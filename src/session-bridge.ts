@@ -1811,6 +1811,10 @@ export class SessionBridgeManager {
           return
         }
         s.proc = proc
+        // A resume of the empty replacement itself may answer with another id: the deferred handoff follows it.
+        if (s.pendingFreshHandoff && resumedSessionId && s.pendingFreshHandoffId === storedId) {
+          s.pendingFreshHandoffId = resumedSessionId
+        }
         s.acpSessionId = resumedSessionId ?? String(res.sessionId)
         if (!freshSession && deliveredPreambleId === undefined) {
           // Pre-upgrade resume: sessions stored before the preamble marker

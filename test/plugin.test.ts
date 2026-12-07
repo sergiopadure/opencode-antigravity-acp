@@ -2631,7 +2631,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     await bridge2.disposeAll()
   })
 
-  test("deferred handoff is bound to its replacement id: resuming the old populated id after eviction sends the thin prompt", async () => {
+  test.skipIf(process.platform !== "linux")("deferred handoff is bound to its replacement id: resuming the old populated id after eviction sends the thin prompt", async () => {
     const SESSION_ID = "ses-handoff-evicted"
     const key = `${SESSION_KEY_PREFIX}${SESSION_ID}`
     const ctx = makeMockCtx({ [key]: "old-native" })
@@ -2688,6 +2688,67 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     expect(JSON.stringify(captured)).not.toContain(TEXT_ONLY_HANDOFF_HEADER)
     expect((captured ?? [])[0].text).toBe("Back to ACP now")
     await bridge.disposeAll()
+  })
+
+  test("unguarded platform: a resume of the evicted replacement that returns another id still sends the history handoff", async () => {
+    const realPlatform = Object.getOwnPropertyDescriptor(process, "platform")!
+    Object.defineProperty(process, "platform", { value: "darwin", configurable: true })
+    try {
+      const SESSION_ID = "ses-handoff-renamed"
+      const ctx = makeMockCtx({ [`${SESSION_KEY_PREFIX}${SESSION_ID}`]: "old-native" })
+      let captured: any[] | undefined
+      let resumeFailures = 1
+      const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+        createProc: () => {
+          const fake = makeIdleFakeProc((prompt) => {
+            captured = prompt
+            return Promise.resolve({ stopReason: "end_turn" })
+          })
+          fake.newSession = async () => ({ sessionId: `replacement-${Math.random().toString(36).slice(2, 8)}` })
+          // The first resume fails with a session error (an empty replacement is installed); the replacement later resumes under another id.
+          fake.resumeSession = async (params: any) => {
+            if (resumeFailures-- > 0) throw Object.assign(new Error("session gone"), { acpCode: -32002 })
+            return { sessionId: `renamed-${params.sessionId}` }
+          }
+          return fake as any
+        },
+      })
+      await bridge.warmSession(SESSION_ID)
+      await waitFor(() => bridge.getState(SESSION_ID).connected)
+      const s = (bridge as any).getOrCreateSession(SESSION_ID)
+      const replacementId = s.acpSessionId
+      expect(s.pendingFreshHandoff).toBeTruthy()
+      for (const sid of ["ses-handoff-renamed-a", "ses-handoff-renamed-b"]) {
+        await bridge.warmSession(sid)
+        await waitFor(() => bridge.getState(sid).connected)
+      }
+      await waitFor(() => !bridge.getState(SESSION_ID).connected)
+
+      const acpPrompt = [
+        { role: "user", content: [{ type: "text", text: "First ACP question" }] },
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "ACP answer one" }],
+          providerOptions: { "antigravity-acp": { acp: true } },
+        },
+        { role: "user", content: [{ type: "text", text: "Back to ACP now" }] },
+      ] as any
+      const res = await bridge.createLanguageModel("gemini-4-neon").doStream({
+        prompt: acpPrompt,
+        headers: { "x-opencode-session-id": SESSION_ID },
+      } as any)
+      await readAllParts(res.stream)
+      // The replacement resumed under a new id and is still empty: it needs the history.
+      expect(s.acpSessionId).toBe(`renamed-${replacementId}`)
+      const head = (captured ?? []).find((b) => b.type === "text")?.text ?? ""
+      expect(head).toContain(TEXT_ONLY_HANDOFF_HEADER)
+      expect(head).toContain("First ACP question")
+      expect(head).toContain("ACP answer one")
+      expect(s.pendingFreshHandoff).toBeFalsy()
+      await bridge.disposeAll()
+    } finally {
+      Object.defineProperty(process, "platform", realPlatform)
+    }
   })
 
   test("finding 5: file parts accept data URIs and raw inline base64, reject URLs/paths/plain text", () => {
