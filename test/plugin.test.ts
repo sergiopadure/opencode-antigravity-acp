@@ -4258,6 +4258,28 @@ describe("session/resume results and errors, cached catalog on empty discovery",
     }
   })
 
+  test.skipIf(process.platform !== "linux")("a fallback resume that returns an id the hold already owns resumes instead of reporting busy", async () => {
+    // Turn 1: resume(acp-stored) renames to acp-B, so the hold owns both ids.
+    // Turn 2: the same-proc tool refresh fails, the fallback start reuses the hold and resume(acp-B) returns acp-stored.
+    let refreshFails = false
+    const { bridge, calls, turn } = makeResumeBridge(
+      async (params: any) => ({ sessionId: params.sessionId === "acp-stored" ? "acp-B" : "acp-stored" }),
+      { newSession: async () => { if (refreshFails) throw new Error("refresh failed"); return { sessionId: "acp-fresh" } } },
+    )
+    try {
+      await turn()
+      expect(calls.prompts).toEqual(["acp-B"])
+      const s = (bridge as any).getOrCreateSession(SID)
+      s.acpToolsSignature = "stale-signature"
+      refreshFails = true
+      const parts = await turn()
+      expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop" } })
+      expect(calls.prompts).toEqual(["acp-B", "acp-stored"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
   const UNREADABLE = "Failed to read session acp-stored; retry, or load it with session/load"
   for (const [code, message] of [
     [-32002, "Resource not found"],

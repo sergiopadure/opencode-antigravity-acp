@@ -58,15 +58,21 @@ export class LockHold {
   private refs = 0
   private open = true
   private readonly held: number[]
+  private readonly nativeIds = new Set<string>()
   constructor(fds: readonly number[]) {
     this.held = [...fds]
   }
-  add(fd: number): void {
+  add(fd: number, nativeId?: string): void {
     if (!this.open) {
       closeLockFd(fd)
       return
     }
     this.held.push(fd)
+    if (nativeId !== undefined) this.nativeIds.add(nativeId)
+  }
+  // A second flock on a key this hold already owns would report busy against ourselves.
+  ownsNative(nativeId: string): boolean {
+    return this.open && this.nativeIds.has(nativeId)
   }
   // One claim, or undefined when the last was already dropped (a closed hold is never revived). The returned function drops it, once.
   ref(): (() => void) | undefined {
