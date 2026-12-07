@@ -668,6 +668,93 @@ describe("single writer per conversation", () => {
       await bridge.disposeAll()
     }
   })
+
+  // Real AcpProcess children (a sleeping stand-in for agy) with the ACP calls stubbed. A stdin EPIPE
+  // marks the proc closed while its child keeps running and keeps its lock reference.
+  function makeEpipeHarness(onPrompt?: (proc: any, opts: any) => Promise<any>) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-epipe-bridge-"))
+    const bin = path.join(dir, "fake-agy")
+    fs.writeFileSync(bin, "#!/bin/sh\nsleep 30\n")
+    fs.chmodSync(bin, 0o755)
+    const procs: any[] = []
+    const createProc = (opts: any) => {
+      const proc: any = new AcpProcess({ ...opts, cwd: dir, binaryPath: bin })
+      const n = procs.length
+      Object.assign(proc, {
+        initialize: async () => ({}), authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: `epipe-native-${n}` }),
+        resumeSession: async ({ sessionId }: any) => ({ sessionId }),
+        setModel: async () => {}, setMode: async () => {}, closeSession: async () => {},
+        notifyCancel: () => {}, cancel: async () => true,
+        prompt: async () => (onPrompt ? onPrompt(proc, opts) : { stopReason: "end_turn" }),
+      })
+      procs.push(proc)
+      return proc
+    }
+    const epipe = (proc: any) => proc.proc.stdin.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }))
+    const lockFree = async (id: string) => {
+      const r = await acquireConversationLock("session", id)
+      if (r.kind === "held") closeLockFd(r.fd)
+      return r.kind === "held"
+    }
+    const turn = async (bridge: SessionBridgeManager, id: string) =>
+      readAllParts((await bridge.createLanguageModel("gemini-4-neon").doStream({
+        headers: { "x-opencode-session-id": id },
+        prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+      } as any)).stream)
+    const cleanup = async (bridge: SessionBridgeManager) => {
+      await bridge.disposeAll()
+      for (const p of procs) await p.dispose().catch(() => {})
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+    return { procs, createProc, epipe, lockFree, turn, cleanup }
+  }
+
+  test.skipIf(process.platform !== "linux")("replacing a proc whose stdin failed disposes it, so a later reset frees the conversation lock", async () => {
+    const id = "epipe-replace"
+    const h = makeEpipeHarness()
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, { createProc: h.createProc })
+    try {
+      await h.turn(bridge, id)
+      expect(h.procs).toHaveLength(1)
+      h.epipe(h.procs[0])
+      expect(h.procs[0].isClosed).toBe(true)
+      // The next turn replaces the dead transport; the child behind it is still running.
+      await h.turn(bridge, id)
+      expect(h.procs).toHaveLength(2)
+      await bridge.resetSession(id)
+      expect(await h.lockFree(id)).toBe(true)
+    } finally { await h.cleanup(bridge) }
+  })
+
+  test.skipIf(process.platform !== "linux")("handoff reset of a wedged prompt on a proc whose stdin failed still disposes it", async () => {
+    const id = "epipe-wedged"
+    const h = makeEpipeHarness()
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, { createProc: h.createProc })
+    try {
+      await h.turn(bridge, id)
+      h.epipe(h.procs[0])
+      ;(bridge as any).getOrCreateSession(id).settlingPrompt = new Promise<void>(() => {})
+      await bridge.softResetForHandoff(id)
+      expect(await h.lockFree(id)).toBe(true)
+    } finally { await h.cleanup(bridge) }
+  }, 15_000)
+
+  test.skipIf(process.platform !== "linux")("global-breaker teardown kills a proc whose stdin already failed", async () => {
+    const id = "epipe-breaker"
+    const h = makeEpipeHarness(async (proc, opts) => {
+      h.epipe(proc)
+      opts.onUpdate("x", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "PERMISSION_DENIED (code 403)" } })
+      return { stopReason: "end_turn" }
+    })
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, { createProc: h.createProc })
+    try {
+      await h.turn(bridge, id)
+      expect(bridge.isCircuitOpen()).toBe(true)
+      let free = false
+      await waitFor(() => { void h.lockFree(id).then((v) => { free = v }); return free }, 3000)
+    } finally { await h.cleanup(bridge) }
+  }, 15_000)
 })
 
 describe("resolveAgyBinary & missing binary handling", () => {

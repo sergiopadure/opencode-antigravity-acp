@@ -1165,14 +1165,12 @@ export class SessionBridgeManager {
           if (settleTimer) clearTimeout(settleTimer)
           if (hung) {
             const wedged = s.proc
-            if (wedged && !wedged.isClosed) {
+            if (wedged) {
               this.intentionallyDisposed.add(wedged)
               this.activeProcs.delete(wedged)
               try {
                 await wedged.dispose()
               } catch {}
-            } else if (wedged) {
-              this.activeProcs.delete(wedged)
             }
             s.proc = undefined
             s.acpSessionId = undefined
@@ -1601,6 +1599,20 @@ export class SessionBridgeManager {
       // the start finalizer then releases the hold instead of spawning behind the teardown.
       if (this.disposed) throw new PluginDisposedError()
       if (newHold) s.hold = hold
+
+      // isClosed does not mean the child is gone (a stdin EPIPE closes the transport only): dispose
+      // the previous proc first so it neither keeps the lock hold nor writes beside its replacement.
+      const previous = s.proc
+      if (previous?.isClosed) {
+        s.proc = undefined
+        this.intentionallyDisposed.add(previous)
+        this.activeProcs.delete(previous)
+        try {
+          await previous.dispose()
+        } catch {}
+        if (this.disposed) throw new PluginDisposedError()
+        throwIfStale()
+      }
 
       let disposedByBridge = false
       // Reuse the session's live proc when it survived a soft handoff reset
@@ -2314,10 +2326,9 @@ export class SessionBridgeManager {
           if (proc) {
             this.intentionallyDisposed.add(proc)
             this.activeProcs.delete(proc)
-            if (!proc.isClosed) {
-              if (sid) proc.notifyCancel(sid)
-              proc.killImmediate()
-            }
+            if (!proc.isClosed && sid) proc.notifyCancel(sid)
+            // Also when only the transport closed: the child may still run and hold the lock.
+            proc.killImmediate()
           }
 
           this.finishTurnCleanStop(
