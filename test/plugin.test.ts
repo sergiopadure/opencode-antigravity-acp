@@ -3292,5 +3292,26 @@ describe("Auxiliary session hooks, fallback title, parameterized data: URIs", ()
       expect(applied).toEqual(["First Title"])
       await bridge.disposeAll()
     })
+
+    test("resetSession clears a stuck title update so new suggestions apply again", async () => {
+      let release!: () => void
+      const gate = new Promise<void>((r) => (release = r))
+      let calls = 0
+      const { bridge, applied, attempts, runTurn, settled } = makeTitleBridge({
+        currentTitle: () => DEFAULT_TITLE,
+        updates: ["Stuck Title", "Fresh Title"],
+        updateImpl: () => (calls++ === 0 ? Effect.promise(() => gate) : Effect.void),
+      })
+      await runTurn("ses-title-e")
+      expect(attempts).toEqual(["Stuck Title"])
+      // The first update hangs with the flag set; a reset must not leave the session muted forever.
+      await bridge.resetSession("ses-title-e")
+      await runTurn("ses-title-e")
+      await settled("ses-title-e")
+      expect(attempts).toEqual(["Stuck Title", "Fresh Title"])
+      expect(applied).toEqual(["Fresh Title"])
+      release()
+      await bridge.disposeAll()
+    })
   })
 })

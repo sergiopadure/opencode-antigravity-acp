@@ -983,6 +983,7 @@ export class SessionBridgeManager {
         s.lastModelId = undefined
         s.lastModeApplied = undefined
         s.lastTitleSent = undefined
+        s.titleUpdating = undefined
         s.lastError = null
         s.pendingFreshHandoff = undefined
         s.settlingPrompt = undefined
@@ -1078,6 +1079,7 @@ export class SessionBridgeManager {
         s.lastModelId = undefined
         s.lastModeApplied = undefined
         s.lastTitleSent = undefined
+        s.titleUpdating = undefined
         s.lastError = null
         s.pendingFreshHandoff = undefined
         s.settlingPrompt = undefined
