@@ -5,6 +5,7 @@ import path from "node:path"
 import { Effect, Stream } from "effect"
 import {
   AcpExitedError,
+  AcpProcess,
   AgyNotFoundError,
   FALLBACK_MODELS,
   buildAgySpawnEnv,
@@ -4153,6 +4154,345 @@ describe("explicit mode/model acknowledgements, setMode serialization, and unsup
     expect(evicted.availableModes).toBeUndefined()
     expect(evicted.modeNotice).toBeUndefined()
     expect(store.get("antigravity-acp:session:lru-m-1")).toBe("acp-1")
+    await bridge.disposeAll()
+  })
+
+  test("pending restrictive mode enforces ctx.permission.assert for same-chunk ack + permission request while keeping public mode ack-based", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-mode-perm-"))
+    const outcomeFile = path.join(dir, "outcome.json")
+    const promptReadyFile = path.join(dir, "prompt-ready")
+    try {
+      const bin = path.join(dir, "fake-agy.mjs")
+      fs.writeFileSync(
+        bin,
+        `import fs from "node:fs"
+import readline from "node:readline"
+const rl = readline.createInterface({ input: process.stdin })
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n")
+let promptId = null
+rl.on("line", (line) => {
+  const m = JSON.parse(line)
+  if (m.method === undefined && m.id === 701) {
+    fs.writeFileSync(${JSON.stringify(outcomeFile)}, JSON.stringify(m.result?.outcome ?? null))
+    send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } })
+    return
+  }
+  if (m.method === "session/new") return send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "acp-chunk-1" } })
+  if (m.method === "session/prompt") {
+    promptId = m.id
+    fs.writeFileSync(${JSON.stringify(promptReadyFile)}, "1")
+    return
+  }
+  if (m.method === "session/set_mode" && m.params?.modeId === "default") {
+    // Emit the mode ack and the permission request in a single stdout chunk so AcpProcess parses both synchronously.
+    const ack = JSON.stringify({ jsonrpc: "2.0", id: m.id, result: {} })
+    const perm = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 701,
+      method: "session/request_permission",
+      params: {
+        sessionId: "acp-chunk-1",
+        toolCall: { toolCallId: "tc-1", name: "run_command", kind: "execute", title: "Run command" },
+        options: [
+          { optionId: "opt-once", kind: "allow_once" },
+          { optionId: "opt-reject", kind: "reject_once" },
+        ],
+      },
+    })
+    process.stdout.write(ack + "\\n" + perm + "\\n")
+    return
+  }
+  send({ jsonrpc: "2.0", id: m.id, result: {} })
+})
+`,
+      )
+      const launcher = path.join(dir, "fake-agy")
+      fs.writeFileSync(
+        launcher,
+        `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(bin)}\n`,
+        { mode: 0o755 },
+      )
+
+      const assertCalls: any[] = []
+      const ctx = {
+        location: { directory: dir },
+        storage: {
+          get: () => Effect.succeed(undefined),
+          set: () => Effect.void,
+          remove: () => Effect.void,
+        },
+        permission: {
+          assert: (input: any) => {
+            assertCalls.push(input)
+            return Effect.fail(new Error("denied"))
+          },
+        },
+      } as any
+      const bridge = new SessionBridgeManager(ctx, dir, undefined, {
+        createProc: (opts) => new AcpProcess({ ...opts, binaryPath: launcher }),
+      })
+      bridge.updateContextSnapshot(SID, { systemText: "", agent: "code-agent", tools: {} })
+
+      try {
+        const lm = bridge.createLanguageModel("gemini-4-neon")
+        const { stream } = await lm.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+          headers: { "x-opencode-session-id": SID, "x-opencode-variant": "high" },
+        } as any)
+        const reading = readAllParts(stream)
+        await waitFor(() => fs.existsSync(promptReadyFile))
+
+        expect(bridge.getState(SID).mode).toBe("auto")
+        const modePromise = bridge.setMode(SID, "default")
+        // Public state stays acknowledgement-based until the RPC resolves.
+        expect(bridge.getState(SID).mode).toBe("auto")
+
+        const st = await modePromise
+        await reading
+        expect(st.mode).toBe("default")
+        expect(assertCalls).toHaveLength(1)
+        expect(JSON.parse(fs.readFileSync(outcomeFile, "utf8"))).toEqual({
+          outcome: "selected",
+          optionId: "opt-reject",
+        })
+      } finally {
+        await bridge.disposeAll()
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("live setMode is serialized with same-process tool-set refresh so it targets the refreshed session and is not overwritten", async () => {
+    let releaseRefreshAck!: () => void
+    let refreshAckPending = false
+    const closedIds = new Set<string>()
+    let sessionSeq = 0
+    const modeCalls: Array<{ sid: string; modeId: string }> = []
+    const store = new Map<string, string>()
+    const ctx = {
+      location: { directory: "/tmp" },
+      storage: {
+        get: (k: string) => Effect.succeed(store.get(k)),
+        set: (k: string, v: unknown) => Effect.sync(() => void store.set(k, String(v))),
+        remove: (k: string) => Effect.sync(() => void store.delete(k)),
+      },
+      permission: { assert: () => Effect.void },
+    } as any
+
+    const createProc = () => {
+      const proc: any = {
+        isClosed: false,
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: `acp-ref-${++sessionSeq}` }),
+        resumeSession: async (p: any) => ({ sessionId: p.sessionId }),
+        closeSession: async (sid: string) => {
+          closedIds.add(sid)
+          return {}
+        },
+        setMode: async (sid: string, modeId: string) => {
+          modeCalls.push({ sid, modeId })
+          if (closedIds.has(sid)) throw acpErr(-32002, "session closed")
+          if (sid === "acp-ref-2" && modeId === "auto") {
+            refreshAckPending = true
+            await new Promise<void>((r) => {
+              releaseRefreshAck = r
+            })
+          }
+          return {}
+        },
+        setModel: async () => ({}),
+        setConfigOption: async () => ({}),
+        prompt: async () => ({ stopReason: "end_turn" }),
+        notifyCancel: () => {},
+        dispose: async () => {
+          proc.isClosed = true
+        },
+      }
+      return proc
+    }
+
+    const bridge = new SessionBridgeManager(ctx, "/tmp", undefined, { createProc })
+    // Warm with empty tools -> acp-ref-1 in "auto" mode.
+    await bridge.warmSession(SID)
+    await waitFor(() => bridge.getState(SID).connected)
+    expect(bridge.getState(SID).acpSessionId).toBe("acp-ref-1")
+
+    // Real tool descriptors arrive -> next turn triggers same-process refresh (close acp-ref-1, create acp-ref-2).
+    bridge.updateContextSnapshot(SID, {
+      systemText: "",
+      agent: "code-agent",
+      tools: { custom_tool: { description: "d", input: { type: "object", properties: {} } } },
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const turnPromise = lm
+      .doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+        headers: { "x-opencode-session-id": SID, "x-opencode-variant": "high" },
+      } as any)
+      .then((r) => readAllParts(r.stream))
+
+    await waitFor(() => refreshAckPending)
+    // Live mode change arrives while refresh mode establishment is pending.
+    const modePromise = bridge.setMode(SID, "plan")
+    await new Promise((r) => setTimeout(r, 20))
+    releaseRefreshAck()
+
+    const [modeState, parts] = await Promise.all([modePromise, turnPromise])
+    expect(parts.find((p) => p.type === "finish")?.finishReason).toEqual({
+      unified: "stop",
+      raw: "end_turn",
+    })
+    expect(modeState.mode).toBe("plan")
+    expect(modeState.connected).toBe(true)
+    expect(bridge.getState(SID).mode).toBe("plan")
+    expect(bridge.getState(SID).acpSessionId).toBe("acp-ref-2")
+    expect(modeCalls).toEqual([
+      { sid: "acp-ref-1", modeId: "auto" },
+      { sid: "acp-ref-2", modeId: "auto" },
+      { sid: "acp-ref-2", modeId: "plan" },
+    ])
+    await bridge.disposeAll()
+  })
+
+  test("live setMode waiting on a refresh also waits for a concurrent resetSession and preserves the requested mode for the replacement", async () => {
+    let releaseRefreshAck!: () => void
+    let refreshAckPending = false
+    const closedIds = new Set<string>()
+    let sessionSeq = 0
+    const modeCalls: Array<{ sid: string; modeId: string }> = []
+    const store = new Map<string, string>()
+    const ctx = {
+      location: { directory: "/tmp" },
+      storage: {
+        get: (k: string) => Effect.succeed(store.get(k)),
+        set: (k: string, v: unknown) => Effect.sync(() => void store.set(k, String(v))),
+        remove: (k: string) => Effect.sync(() => void store.delete(k)),
+      },
+      permission: { assert: () => Effect.void },
+    } as any
+
+    const createProc = () => {
+      const proc: any = {
+        isClosed: false,
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: `acp-ref-${++sessionSeq}` }),
+        resumeSession: async (p: any) => ({ sessionId: p.sessionId }),
+        closeSession: async (sid: string) => {
+          closedIds.add(sid)
+          return {}
+        },
+        setMode: async (sid: string, modeId: string) => {
+          modeCalls.push({ sid, modeId })
+          if (closedIds.has(sid)) throw acpErr(-32002, "session closed")
+          if (sid === "acp-ref-2" && modeId === "auto") {
+            refreshAckPending = true
+            await new Promise<void>((r) => {
+              releaseRefreshAck = r
+            })
+          }
+          return {}
+        },
+        setModel: async () => ({}),
+        setConfigOption: async () => ({}),
+        prompt: async () => ({ stopReason: "end_turn" }),
+        notifyCancel: () => {},
+        dispose: async () => {
+          proc.isClosed = true
+        },
+      }
+      return proc
+    }
+
+    const bridge = new SessionBridgeManager(ctx, "/tmp", undefined, { createProc })
+    await bridge.warmSession(SID)
+    await waitFor(() => bridge.getState(SID).connected)
+
+    bridge.updateContextSnapshot(SID, {
+      systemText: "",
+      agent: "code-agent",
+      tools: { custom_tool: { description: "d", input: { type: "object", properties: {} } } },
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const turnPromise = lm
+      .doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+        headers: { "x-opencode-session-id": SID, "x-opencode-variant": "high" },
+      } as any)
+      .then((r) => readAllParts(r.stream))
+
+    await waitFor(() => refreshAckPending)
+    const modePromise = bridge.setMode(SID, "plan")
+    await new Promise((r) => setTimeout(r, 20))
+    const resetPromise = bridge.resetSession(SID)
+    await new Promise((r) => setTimeout(r, 20))
+    releaseRefreshAck()
+
+    const [modeState, , parts] = await Promise.all([modePromise, resetPromise, turnPromise])
+    expect(parts.find((p) => p.type === "finish")?.finishReason).toEqual({
+      unified: "stop",
+      raw: "end_turn",
+    })
+    expect(modeState.mode).toBe("plan")
+    expect(bridge.getState(SID).mode).toBe("plan")
+    expect(modeCalls.some((c) => c.sid === "acp-ref-1" && c.modeId === "plan")).toBe(false)
+    expect(modeCalls.at(-1)).toEqual({ sid: "acp-ref-3", modeId: "plan" })
+    await bridge.disposeAll()
+  })
+
+  test("cancelled partial model fallback invalidates cached lastModelId while preserving AbortError propagation", async () => {
+    const controller = new AbortController()
+    let childModel = ""
+    const { bridge, calls } = makeModeBridge({
+      onSetModel: async (_idx, _sid, modelId) => {
+        if (modelId.startsWith("claude-sonnet-5-5")) {
+          throw acpErr(-32601, "Method not found")
+        }
+        childModel = modelId
+        return {}
+      },
+      onSetConfigOption: async (_idx, _sid, configId, value) => {
+        if (configId === "model") {
+          childModel = value
+          return {}
+        }
+        // Abort fires and thought_level rejects after base model already switched on the child.
+        controller.abort()
+        throw acpErr(-32602, "thought_level rejected")
+      },
+    })
+
+    const run = (model: string, signal?: AbortSignal) =>
+      bridge
+        .createLanguageModel(model)
+        .doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+          headers: { "x-opencode-session-id": SID, "x-opencode-variant": "high" },
+          abortSignal: signal,
+        } as any)
+        .then((r) => readAllParts(r.stream))
+
+    // Turn 1 sets gemini-4-neon-high.
+    await run("gemini-4-neon")
+    expect(childModel).toBe("gemini-4-neon-high")
+    expect(calls.setModels.map((m) => m.modelId)).toEqual(["gemini-4-neon-high"])
+
+    // Turn 2 switches base model via fallback, then aborts on thought_level failure.
+    await expect(run("claude-sonnet-5-5", controller.signal)).rejects.toMatchObject({
+      name: "AbortError",
+    })
+    expect(childModel).toBe("claude-sonnet-5-5")
+
+    // Turn 3 asks for gemini-4-neon again: must NOT skip model selection.
+    await run("gemini-4-neon")
+    expect(childModel).toBe("gemini-4-neon-high")
+    expect(calls.setModels.map((m) => m.modelId)).toEqual([
+      "gemini-4-neon-high",
+      "claude-sonnet-5-5-high",
+      "gemini-4-neon-high",
+    ])
     await bridge.disposeAll()
   })
 })

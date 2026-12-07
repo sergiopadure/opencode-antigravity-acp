@@ -163,6 +163,8 @@ interface BridgeSession {
   modeLock?: Promise<void>
   /** Live child with an in-flight set_mode; if it exits mid-call, setMode's failClosed owns the stop. */
   modeSetProc?: AcpProcess
+  /** Mode of an in-flight live setMode RPC; restrictive targets apply to permission checks immediately while public s.mode stays ack-based. */
+  pendingMode?: AcpMode
   codeModeEnabled: boolean
   acpSessionId?: string
   proc?: AcpProcess
@@ -980,6 +982,7 @@ export class SessionBridgeManager {
             victim.availableModes = undefined
             victim.modeNotice = undefined
             victim.modeSetProc = undefined
+            victim.pendingMode = undefined
           }
           if (!proc.isClosed) {
             try {
@@ -1037,7 +1040,12 @@ export class SessionBridgeManager {
     sessionID: string,
     mode: AcpMode,
   ): Promise<SessionPublicState> {
-    if (s.startLock) await s.startLock.catch(() => {})
+    // Wait for both in-flight resets and starts/refreshes before capturing proc/acpSessionId
+    // (strict lock order: modeLock -> resetLock -> startLock; never deadlocks).
+    while (s.resetLock || s.startLock) {
+      const pending = s.resetLock ?? s.startLock
+      if (pending) await pending.catch(() => {})
+    }
     // Only pre-empt "auto" when the child explicitly advertised a non-empty mode list omitting it.
     if (
       mode === "auto" &&
@@ -1053,6 +1061,7 @@ export class SessionBridgeManager {
       const proc = s.proc
       const acpSid = s.acpSessionId
       s.modeSetProc = proc
+      s.pendingMode = mode
       try {
         const ack = await proc.setMode(acpSid, mode)
         if (!isModeAck(ack, mode)) throw new Error("unexpected response")
@@ -1078,6 +1087,7 @@ export class SessionBridgeManager {
         }
       } finally {
         if (s.modeSetProc === proc) s.modeSetProc = undefined
+        if (s.pendingMode === mode) s.pendingMode = undefined
       }
     } else {
       // No child yet: the mode is acknowledged by the child before its first prompt.
@@ -1110,7 +1120,10 @@ export class SessionBridgeManager {
         s.modeNotice = undefined
         s.settlingPrompt = undefined
       }
-      if (s.modeSetProc === proc) s.modeSetProc = undefined
+      if (s.modeSetProc === proc) {
+        s.modeSetProc = undefined
+        s.pendingMode = undefined
+      }
       if (!proc.isClosed && acpSid) proc.notifyCancel(acpSid)
       disposed = proc.dispose().catch(() => {})
     }
@@ -1201,6 +1214,7 @@ export class SessionBridgeManager {
         s.availableModes = undefined
         s.modeNotice = undefined
         s.modeSetProc = undefined
+        s.pendingMode = undefined
         s.lastTitleSent = undefined
         s.titleUpdating = undefined
         s.lastError = null
@@ -1301,6 +1315,7 @@ export class SessionBridgeManager {
         s.availableModes = undefined
         s.modeNotice = undefined
         s.modeSetProc = undefined
+        s.pendingMode = undefined
         s.lastTitleSent = undefined
         s.titleUpdating = undefined
         s.lastError = null
@@ -1471,6 +1486,7 @@ export class SessionBridgeManager {
         s.availableModes = undefined
         s.modeNotice = undefined
         s.modeSetProc = undefined
+        s.pendingMode = undefined
         if (!proc.isClosed && acpSid) {
           try {
             proc.notifyCancel(acpSid)
@@ -1584,6 +1600,15 @@ export class SessionBridgeManager {
         }
         continue
       }
+      // Wait for an in-flight live setMode before starting or refreshing a session
+      // (strict lock order: modeLock waits on startLock; ensureAcpSession awaits modeLock only while startLock is unset).
+      const modeLock = s.modeLock
+      if (modeLock) {
+        try {
+          await modeLock
+        } catch {}
+        continue
+      }
       if (s.proc && !s.proc.isClosed && s.acpSessionId) {
         // `agy acp` caches `tools/list` per acpSessionId: if the live snapshot
         // now serves a different tool set than the session was created with
@@ -1593,63 +1618,104 @@ export class SessionBridgeManager {
         if (s.acpToolsSignature !== undefined && s.acpToolsSignature !== acpToolsSignatureFor(s)) {
           const proc = s.proc
           const staleId = s.acpSessionId
-          try {
-            if (s.codeModeEnabled) {
-              await this.mcpRelay.start()
+          const refreshCodeMode = s.codeModeEnabled
+          const refreshGeneration = s.startGeneration
+          let refreshed: { proc: AcpProcess; acpSessionId: string; freshSession: true } | undefined
+          const refreshPromise = (async () => {
+            try {
+              if (refreshCodeMode) {
+                await this.mcpRelay.start()
+              }
+            } catch {}
+            let relayUrl = ""
+            try {
+              relayUrl = refreshCodeMode ? this.mcpRelay.urlForSession(s.sessionID) : ""
+            } catch {}
+            const mcpServers = refreshCodeMode
+              ? [
+                  {
+                    type: "http" as const,
+                    name: "oc",
+                    url: relayUrl,
+                    headers: this.mcpRelay.authHeaders(),
+                  },
+                ]
+              : []
+            const checkRefreshLive = () => {
+              if (this.disposed) throw new PluginDisposedError()
+              if (
+                s.startGeneration !== refreshGeneration ||
+                s.codeModeEnabled !== refreshCodeMode ||
+                s.proc !== proc
+              ) {
+                throw new StaleAcpStartError()
+              }
             }
-          } catch {}
-          let relayUrl = ""
-          try {
-            relayUrl = s.codeModeEnabled ? this.mcpRelay.urlForSession(s.sessionID) : ""
-          } catch {}
-          const mcpServers = s.codeModeEnabled
-            ? [
-                {
-                  type: "http" as const,
-                  name: "oc",
-                  url: relayUrl,
-                  headers: this.mcpRelay.authHeaders(),
-                },
-              ]
-            : []
-          try {
-            if (!proc.isClosed && staleId) {
-              await proc.closeSession(staleId).catch(() => {})
+            try {
+              checkRefreshLive()
+              if (!proc.isClosed && staleId) {
+                await proc.closeSession(staleId).catch(() => {})
+              }
+              checkRefreshLive()
+              const res = await proc.newSession({ cwd: s.cwd, mcpServers })
+              if (!res?.sessionId) throw new Error("empty sessionId from refreshed ACP session")
+              const refreshedId = String(res.sessionId)
+              checkRefreshLive()
+              const established = await this.establishSessionMode(s, proc, refreshedId, res)
+              checkRefreshLive()
+              s.acpSessionId = refreshedId
+              s.pendingPreambleSessionId = s.acpSessionId
+              s.acpToolsSignature = acpToolsSignatureFor(s)
+              s.lastModelId = undefined
+              s.availableModes = established.availableModes
+              s.mode = established.mode
+              if (established.mode !== "auto") s.previousMode = established.mode
+              s.lastModeApplied = established.mode
+              s.modeNotice = established.modeNotice
+              s.lastError = null
+              await this.runStorageSet(s.sessionID, s.acpSessionId)
+              checkRefreshLive()
+              this.notifyChanged(s.sessionID)
+              refreshed = { proc, acpSessionId: s.acpSessionId, freshSession: true }
+            } catch (err) {
+              if (err instanceof StaleAcpStartError || err instanceof PluginDisposedError) {
+                throw err
+              }
+              // Refresh failed: drop the stale id so the full start path below
+              // spawns cleanly instead of reusing a broken session.
+              if (s.proc === proc) {
+                s.acpSessionId = undefined
+                s.acpToolsSignature = undefined
+                s.lastModelId = undefined
+                s.lastModeApplied = undefined
+                s.availableModes = undefined
+                s.modeNotice = undefined
+              }
+              if (err instanceof ModeAckError) {
+                this.intentionallyDisposed.add(proc)
+                this.activeProcs.delete(proc)
+                if (s.proc === proc) s.proc = undefined
+                await proc.dispose().catch(() => {})
+                throw err
+              }
             }
-            const res = await proc.newSession({ cwd: s.cwd, mcpServers })
-            if (!res?.sessionId) throw new Error("empty sessionId from refreshed ACP session")
-            const refreshedId = String(res.sessionId)
-            const established = await this.establishSessionMode(s, proc, refreshedId, res)
-            s.acpSessionId = refreshedId
-            s.pendingPreambleSessionId = s.acpSessionId
-            s.acpToolsSignature = acpToolsSignatureFor(s)
-            s.lastModelId = undefined
-            s.availableModes = established.availableModes
-            s.mode = established.mode
-            if (established.mode !== "auto") s.previousMode = established.mode
-            s.lastModeApplied = established.mode
-            s.modeNotice = established.modeNotice
-            s.lastError = null
-            await this.runStorageSet(s.sessionID, s.acpSessionId)
-            this.notifyChanged(s.sessionID)
-            return { proc, acpSessionId: s.acpSessionId, freshSession: true }
+          })()
+          let lockRef!: Promise<void>
+          lockRef = refreshPromise.finally(() => {
+            if (s.startLock === lockRef) s.startLock = undefined
+          })
+          s.startLock = lockRef
+          try {
+            await lockRef
           } catch (err) {
-            // Refresh failed: drop the stale id so the full start path below
-            // spawns cleanly instead of reusing a broken session.
-            s.acpSessionId = undefined
-            s.acpToolsSignature = undefined
-            s.lastModelId = undefined
-            s.lastModeApplied = undefined
-            s.availableModes = undefined
-            s.modeNotice = undefined
-            if (err instanceof ModeAckError) {
-              this.intentionallyDisposed.add(proc)
-              this.activeProcs.delete(proc)
-              if (s.proc === proc) s.proc = undefined
-              await proc.dispose().catch(() => {})
-              throw err
+            if (err instanceof StaleAcpStartError && !this.disposed) {
+              if (opts?.retryOnStale === false) throw err
+              continue
             }
+            throw err
           }
+          if (refreshed) return refreshed
+          continue
         } else {
           return { proc: s.proc, acpSessionId: s.acpSessionId, freshSession: false }
         }
@@ -2019,6 +2085,7 @@ export class SessionBridgeManager {
     s.lastModeApplied = undefined
     s.availableModes = undefined
     s.modeNotice = undefined
+    s.pendingMode = undefined
     s.settlingPrompt = undefined
     s.pendingFreshHandoff = undefined
     if (s.activeTurn) {
@@ -2079,7 +2146,9 @@ export class SessionBridgeManager {
         : { outcome: "cancelled" }
     }
 
-    if (s.mode === "auto") {
+    // Enforce any pending restrictive mode immediately so a permission request in the
+    // same stdout chunk as the set_mode ack cannot bypass ctx.permission.assert.
+    if (s.mode === "auto" && (s.pendingMode === undefined || s.pendingMode === "auto")) {
       return allowOpt
         ? { outcome: "selected", optionId: allowOpt.optionId }
         : { outcome: "cancelled" }
@@ -2535,6 +2604,7 @@ export class SessionBridgeManager {
           s.availableModes = undefined
           s.modeNotice = undefined
           s.modeSetProc = undefined
+          s.pendingMode = undefined
           s.settlingPrompt = undefined
           if (proc) {
             this.intentionallyDisposed.add(proc)
@@ -2982,6 +3052,7 @@ export class SessionBridgeManager {
               s.availableModes = undefined
               s.modeNotice = undefined
               s.modeSetProc = undefined
+              s.pendingMode = undefined
               s.lastError =
                 "Previous Antigravity prompt did not settle in time; started a fresh session."
               // Await the removal so the replacement session below never
@@ -3103,6 +3174,9 @@ export class SessionBridgeManager {
           { stream: ReadableStream<LanguageModelV3StreamPart> } | undefined
         > => {
           if (s.lastModelId === target.acpModelId) return undefined
+          // Invalidate before mutating the child's model so a cancelled partial fallback
+          // cannot leave the previous model cached.
+          s.lastModelId = undefined
           try {
             await bridge.selectModel(proc, acpSessionId, target)
           } catch (err) {
@@ -3115,7 +3189,7 @@ export class SessionBridgeManager {
             await bridge.failClosed(s, failure.text, failure.raw)
             return { stream: bridge.createImmediateTextStream(failure.text, failure.raw) }
           }
-          if (!isStaleInstall() && !wasDetached()) {
+          if (!isStaleInstall() && !wasDetached() && !options.abortSignal?.aborted) {
             s.lastModelId = target.acpModelId
           }
           return undefined
@@ -3273,6 +3347,7 @@ export class SessionBridgeManager {
                     s.availableModes = undefined
                     s.modeNotice = undefined
                     s.modeSetProc = undefined
+                    s.pendingMode = undefined
                   }
                   s.lastModelId = undefined
                   s.lastModeApplied = undefined
