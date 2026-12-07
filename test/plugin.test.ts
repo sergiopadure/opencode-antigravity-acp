@@ -117,6 +117,17 @@ async function waitFor(cond: () => boolean, ms = 5000): Promise<void> {
   }
 }
 
+// Polls until the lock can be taken: a spawn `error` is delivered asynchronously, so the release it triggers may land after the rejected request. Bounded; a lock that is never released fails the test.
+async function acquireLockWithin(id: string, ms = 2000) {
+  const t0 = Date.now()
+  for (;;) {
+    const r = await acquireConversationLock("session", id)
+    if (r.kind !== "busy") return r
+    if (Date.now() - t0 > ms) throw new Error(`conversation lock "${id}" still busy ${ms}ms after the spawn error`)
+    await new Promise((res) => setTimeout(res, 10))
+  }
+}
+
 describe("single writer per conversation", () => {
   test.skipIf(process.platform !== "linux")("stale-install retry maps lock contention to a stopped stream", async () => {
     const id = "retry-lock-busy"
@@ -510,7 +521,7 @@ describe("single writer per conversation", () => {
       })
       releaseErr()
       await expect(procErr.initialize()).rejects.toBeInstanceOf(AgyNotFoundError)
-      const afterErr = await acquireConversationLock("session", idErr)
+      const afterErr = await acquireLockWithin(idErr)
       expect(afterErr.kind).toBe("held")
       if (afterErr.kind === "held") fdAfterErr = afterErr.fd
     } finally {
