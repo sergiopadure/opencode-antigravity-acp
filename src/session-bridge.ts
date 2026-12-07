@@ -1595,6 +1595,9 @@ export class SessionBridgeManager {
           throwIfStale()
         }
       }
+      // disposeAll() does not bump the generation, so recheck it after the lock/storage awaits:
+      // the start finalizer then releases the hold instead of spawning behind the teardown.
+      if (this.disposed) throw new PluginDisposedError()
       if (newHold) s.hold = hold
 
       let disposedByBridge = false

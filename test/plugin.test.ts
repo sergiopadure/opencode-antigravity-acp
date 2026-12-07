@@ -220,6 +220,39 @@ describe("single writer per conversation", () => {
     } finally { await bridge.disposeAll() }
   })
 
+  test.skipIf(process.platform !== "linux")("disposal during the lock/storage awaits spawns nothing and releases the locks", async () => {
+    const id = "dispose-mid-start"
+    const key = `antigravity-acp:session:${id}`
+    const ctx = makeMockCtx({ [key]: "stored-native" })
+    const get = ctx.storage.get
+    let reading!: () => void
+    const readStarted = new Promise<void>((r) => { reading = r })
+    let releaseRead!: () => void
+    const gate = new Promise<void>((r) => { releaseRead = r })
+    ctx.storage.get = (k: string) => k === key ? Effect.promise(async () => { reading(); await gate; return Effect.runPromise(get(k)) }) : get(k)
+    let starts = 0
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, { createProc: () => {
+      starts++
+      return { isClosed: false, initialize: async () => ({}), authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "late" }), resumeSession: async ({ sessionId }: any) => ({ sessionId }),
+        setModel: async () => {}, setMode: async () => {}, prompt: async () => ({ stopReason: "end_turn" }),
+        closeSession: async () => {}, dispose: async () => {} } as any
+    } })
+    const streaming = bridge.createLanguageModel("gemini-4-neon").doStream({ headers: { "x-opencode-session-id": id }, prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }] } as any)
+    await readStarted
+    await bridge.disposeAll()
+    releaseRead()
+    const parts = await readAllParts((await streaming).stream)
+    expect(starts).toBe(0)
+    expect((bridge as any).activeProcs.size).toBe(0)
+    expect(parts.at(-1)).toMatchObject({ finishReason: { raw: "plugin_disposed" } })
+    for (const [domain, lockId] of [["session", id], ["native", "stored-native"]] as const) {
+      const again = await acquireConversationLock(domain, lockId)
+      expect(again.kind).toBe("held")
+      if (again.kind === "held") closeLockFd(again.fd)
+    }
+  })
+
   test.skipIf(process.platform !== "linux")("rejects native aliases until the owner releases", async () => {
     const ctx = makeMockCtx({ "antigravity-acp:session:alias-a": "shared-native", "antigravity-acp:session:alias-b": "shared-native" })
     let starts = 0
