@@ -8,13 +8,30 @@ import { buildAgySpawnEnv } from "./acp-client.js"
 export type LockResult =
   | { readonly kind: "held"; readonly fd: number } // the caller owns fd and must close it (normally through LockHold)
   | { readonly kind: "busy" } // another open file description holds this key
-  | { readonly kind: "unavailable" } // Linux, but no usable helper, profile or lock file: fail closed
-  | { readonly kind: "unguarded" } // not Linux
+  | { readonly kind: "unavailable" } // Linux with usable flock, but profile or lock file is unusable: fail closed
+  | { readonly kind: "unguarded" } // not Linux, or flock binary is missing/incompatible
 
 const LOCK_DIR = path.join(".local", "state", "opencode-antigravity-acp", "locks")
 const CONFLICT = 75
 const HELPER_TIMEOUT_MS = 3_000
 const FLOCK_PATHS = ["/usr/bin/flock", "/bin/flock"]
+
+let warnedHelper = false
+
+function warnHelperOnce(reason: string): void {
+  if (warnedHelper) return
+  warnedHelper = true
+  try {
+    console.warn(
+      `[antigravity-acp] Linux conversation lock disabled (falling back to unguarded): ${reason}`,
+    )
+  } catch {}
+}
+
+/** @internal Test helper to reset the one-time flock fallback warning. */
+export function resetConversationLockForTests(): void {
+  warnedHelper = false
+}
 
 function findFlock(): string | undefined {
   const onPath = (process.env.PATH ?? "").split(path.delimiter).filter((d) => path.isAbsolute(d)).map((d) => path.join(d, "flock"))
@@ -44,10 +61,11 @@ export class LockHold {
   constructor(fds: readonly number[]) {
     this.held = [...fds]
   }
-  get fds(): readonly number[] {
-    return [...this.held]
-  }
   add(fd: number): void {
+    if (!this.open) {
+      closeLockFd(fd)
+      return
+    }
     this.held.push(fd)
   }
   // One claim, or undefined when the last was already dropped (a closed hold is never revived). The returned function drops it, once.
@@ -65,13 +83,19 @@ export class LockHold {
   }
 }
 
-export function acquireConversationLock(domain: "session" | "native", id: string): Promise<LockResult> {
+export function acquireConversationLock(
+  domain: "session" | "native",
+  id: string,
+  flockPath?: string | null,
+): Promise<LockResult> {
   if (process.platform !== "linux") return Promise.resolve({ kind: "unguarded" })
-  let flock: string | undefined
+  const flock = flockPath === undefined ? findFlock() : (flockPath ?? undefined)
+  if (!flock) {
+    warnHelperOnce("flock binary not found")
+    return Promise.resolve({ kind: "unguarded" })
+  }
   let fd: number
   try {
-    flock = findFlock()
-    if (!flock) return Promise.resolve({ kind: "unavailable" })
     fd = fs.openSync(lockFile(domain, id), fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW, 0o600)
   } catch {
     return Promise.resolve({ kind: "unavailable" })
@@ -87,18 +111,26 @@ export function acquireConversationLock(domain: "session" | "native", id: string
       if (r.kind !== "held") closeLockFd(fd)
       resolve(r)
     }
+    const fallback = (reason: string) => {
+      if (!settled) warnHelperOnce(reason)
+      done({ kind: "unguarded" })
+    }
     timer = setTimeout(() => {
       try {
         child?.kill("SIGKILL")
       } catch {}
-      done({ kind: "unavailable" })
+      fallback("flock helper timed out")
     }, HELPER_TIMEOUT_MS)
     try {
-      child = spawn(flock!, ["-n", "-E", String(CONFLICT), "3"], { stdio: ["ignore", "ignore", "ignore", fd], env: {} })
+      child = spawn(flock, ["-n", "-E", String(CONFLICT), "3"], { stdio: ["ignore", "ignore", "ignore", fd], env: {} })
     } catch {
-      return done({ kind: "unavailable" })
+      return fallback("flock binary could not be executed")
     }
-    child.once("error", () => done({ kind: "unavailable" }))
-    child.once("exit", (code) => done(code === 0 ? { kind: "held", fd } : code === CONFLICT ? { kind: "busy" } : { kind: "unavailable" }))
+    child.once("error", () => fallback("flock binary could not be executed"))
+    child.once("exit", (code, signal) => {
+      if (code === 0) return done({ kind: "held", fd })
+      if (code === CONFLICT) return done({ kind: "busy" })
+      fallback(`flock binary does not support -n -E ${CONFLICT} (exit=${code ?? signal ?? "unknown"})`)
+    })
   })
 }

@@ -4,6 +4,7 @@ import os from "node:os"
 import path from "node:path"
 import { Effect } from "effect"
 import {
+  AcpProcess,
   AgyNotFoundError,
   FALLBACK_MODELS,
   buildAgySpawnEnv,
@@ -30,7 +31,12 @@ import {
   stripUnsafeInternalLines,
 } from "../src/history-sanitizer.js"
 import { McpRelayServer } from "../src/mcp-relay.js"
-import { acquireConversationLock, closeLockFd } from "../src/conversation-lock.js"
+import {
+  LockHold,
+  acquireConversationLock,
+  closeLockFd,
+  resetConversationLockForTests,
+} from "../src/conversation-lock.js"
 import { elicitationToQuestions, parseQuestionToolAnswers } from "../src/question-bridge.js"
 import {
   SessionBridgeManager,
@@ -180,8 +186,8 @@ describe("single writer per conversation", () => {
         setModel: async () => {}, setMode: async () => {}, prompt: async () => ({ stopReason: "end_turn" }),
         closeSession: async () => {}, dispose: async () => { release?.() } } as any
     }
-    const a = new SessionBridgeManager(ctx, "/tmp", undefined, { createProc })
-    const b = new SessionBridgeManager(ctx, "/tmp", undefined, { createProc })
+    const a = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, { createProc })
+    const b = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, { createProc })
     const run = async (bridge: SessionBridgeManager) => readAllParts((await bridge.createLanguageModel("gemini-4-neon").doStream({ headers: { "x-opencode-session-id": "fresh-lock" }, prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }] } as any)).stream)
     try {
       await run(a)
@@ -226,8 +232,8 @@ describe("single writer per conversation", () => {
         setModel: async () => {}, setMode: async () => {}, prompt: async () => ({ stopReason: "end_turn" }),
         closeSession: async () => {}, dispose: async () => { release?.() } } as any
     }
-    const a = new SessionBridgeManager(ctx, "/tmp", undefined, { createProc })
-    const b = new SessionBridgeManager(ctx, "/tmp", undefined, { createProc })
+    const a = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, { createProc })
+    const b = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, { createProc })
     const run = async (bridge: SessionBridgeManager, id: string) => readAllParts((await bridge.createLanguageModel("gemini-4-neon").doStream({ headers: { "x-opencode-session-id": id }, prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }] } as any)).stream)
     try {
       await run(a, "alias-a")
@@ -277,8 +283,8 @@ describe("single writer per conversation", () => {
         dispose: async () => { release?.() },
       } as any
     }
-    const a = new SessionBridgeManager(ctx, "/tmp", undefined, { createProc })
-    const b = new SessionBridgeManager(ctx, "/tmp", undefined, { createProc })
+    const a = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, { createProc })
+    const b = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, { createProc })
     const headers = { "x-opencode-session-id": id }
     const prompt = [{ role: "user", content: [{ type: "text", text: "hello" }] }]
     try {
@@ -295,6 +301,338 @@ describe("single writer per conversation", () => {
     } finally {
       await a.disposeAll()
       await b.disposeAll()
+    }
+  })
+
+  test.skipIf(process.platform !== "linux")("missing flock binary falls back to unguarded and warns once", async () => {
+    resetConversationLockForTests()
+    const warnings: string[] = []
+    const origWarn = console.warn
+    console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(" ")) }
+    const ctx = makeMockCtx()
+    let starts = 0
+    const bridge = new SessionBridgeManager(ctx, "/tmp", undefined, {
+      flockPath: null,
+      createProc: () => {
+        starts++
+        return {
+          isClosed: false, initialize: async () => ({}), authenticate: async () => ({}),
+          newSession: async () => ({ sessionId: "unguarded-native-1" }),
+          resumeSession: async ({ sessionId }: any) => ({ sessionId }),
+          setModel: async () => {}, setMode: async () => {},
+          prompt: async () => ({ stopReason: "end_turn" }),
+          closeSession: async () => {}, dispose: async () => {},
+        } as any
+      },
+    })
+    try {
+      expect(await acquireConversationLock("session", "missing-flock-direct", null)).toEqual({ kind: "unguarded" })
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      for (const sid of ["missing-flock-1", "missing-flock-2"]) {
+        const parts = await readAllParts((await lm.doStream({
+          headers: { "x-opencode-session-id": sid },
+          prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+        } as any)).stream)
+        expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop" } })
+      }
+      expect(starts).toBe(2)
+      expect(await Effect.runPromise(ctx.storage.get("antigravity-acp:session:missing-flock-1"))).toBe("unguarded-native-1")
+      expect(warnings.filter((w) => w.includes("Linux conversation lock disabled"))).toHaveLength(1)
+    } finally {
+      console.warn = origWarn
+      resetConversationLockForTests()
+      await bridge.disposeAll()
+    }
+  })
+
+  test.skipIf(process.platform !== "linux")("unsupported flock binary (without -E) falls back to unguarded and warns once", async () => {
+    resetConversationLockForTests()
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-busybox-flock-"))
+    const fakeFlock = path.join(tmpDir, "flock")
+    fs.writeFileSync(fakeFlock, "#!/bin/sh\necho 'flock: unrecognized option: E' >&2\nexit 1\n")
+    fs.chmodSync(fakeFlock, 0o755)
+    const warnings: string[] = []
+    const origWarn = console.warn
+    console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(" ")) }
+    const ctx = makeMockCtx()
+    let starts = 0
+    const bridge = new SessionBridgeManager(ctx, "/tmp", undefined, {
+      flockPath: fakeFlock,
+      createProc: () => {
+        starts++
+        return {
+          isClosed: false, initialize: async () => ({}), authenticate: async () => ({}),
+          newSession: async () => ({ sessionId: "busybox-native-1" }),
+          resumeSession: async ({ sessionId }: any) => ({ sessionId }),
+          setModel: async () => {}, setMode: async () => {},
+          prompt: async () => ({ stopReason: "end_turn" }),
+          closeSession: async () => {}, dispose: async () => {},
+        } as any
+      },
+    })
+    try {
+      expect(await acquireConversationLock("session", "busybox-direct", fakeFlock)).toEqual({ kind: "unguarded" })
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      for (const sid of ["busybox-1", "busybox-2"]) {
+        const parts = await readAllParts((await lm.doStream({
+          headers: { "x-opencode-session-id": sid },
+          prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+        } as any)).stream)
+        expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop" } })
+      }
+      expect(starts).toBe(2)
+      expect(await Effect.runPromise(ctx.storage.get("antigravity-acp:session:busybox-1"))).toBe("busybox-native-1")
+      expect(warnings.filter((w) => w.includes("Linux conversation lock disabled"))).toHaveLength(1)
+    } finally {
+      console.warn = origWarn
+      resetConversationLockForTests()
+      await bridge.disposeAll()
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test.skipIf(process.platform !== "linux")("production AcpProcess releases lock on dispose even when a detached descendant outlives it", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-proc-lock-"))
+    const pidFile = path.join(tmpDir, "descendant.pid")
+    const fakeAgy = path.join(tmpDir, "fake-agy")
+    // Spawn a detached descendant in its own session so it survives AcpProcess's process-group kill.
+    fs.writeFileSync(
+      fakeAgy,
+      `#!/bin/sh\nsetsid sh -c 'sleep 30' >/dev/null 2>&1 </dev/null &\necho $! > "${pidFile}"\nsleep 30\n`,
+    )
+    fs.chmodSync(fakeAgy, 0o755)
+    const id = "prod-acp-descendant"
+    const acquired = await acquireConversationLock("session", id)
+    expect(acquired.kind).toBe("held")
+    if (acquired.kind !== "held") throw new Error("test lock unavailable")
+    const hold = new LockHold([acquired.fd])
+    const releaseLocal = hold.ref()!
+    let descendantPid: number | undefined
+    let proc: AcpProcess | undefined
+    let reacquiredFd: number | undefined
+    try {
+      proc = new AcpProcess({ cwd: tmpDir, binaryPath: fakeAgy, lockHold: hold })
+      releaseLocal()
+      await waitFor(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, "utf8").trim().length > 0)
+      descendantPid = Number(fs.readFileSync(pidFile, "utf8").trim())
+      expect(Number.isInteger(descendantPid) && descendantPid > 0).toBe(true)
+      // While AcpProcess is running, the lock is held.
+      expect(await acquireConversationLock("session", id)).toEqual({ kind: "busy" })
+      // Dispose through the real AcpProcess release path.
+      await proc.dispose()
+      // The detached descendant is still alive, yet it did not inherit the lock fd.
+      expect(() => process.kill(descendantPid!, 0)).not.toThrow()
+      const after = await acquireConversationLock("session", id)
+      expect(after.kind).toBe("held")
+      if (after.kind === "held") reacquiredFd = after.fd
+    } finally {
+      releaseLocal()
+      if (reacquiredFd !== undefined) closeLockFd(reacquiredFd)
+      if (proc) await proc.dispose().catch(() => {})
+      if (descendantPid) {
+        try { process.kill(-descendantPid, "SIGKILL") } catch {}
+        try { process.kill(descendantPid, "SIGKILL") } catch {}
+      }
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test.skipIf(process.platform !== "linux")("production AcpProcess releases lock on ENOENT error and on attachLockHold dispose", async () => {
+    // 1) ENOENT error release path
+    const idErr = "prod-acp-enoent"
+    const first = await acquireConversationLock("session", idErr)
+    expect(first.kind).toBe("held")
+    if (first.kind !== "held") throw new Error("test lock unavailable")
+    const holdErr = new LockHold([first.fd])
+    const releaseErr = holdErr.ref()!
+    let fdAfterErr: number | undefined
+    try {
+      const procErr = new AcpProcess({
+        cwd: "/tmp",
+        binaryPath: "/nonexistent/agy-prod-lock-test",
+        lockHold: holdErr,
+      })
+      releaseErr()
+      await expect(procErr.initialize()).rejects.toBeInstanceOf(AgyNotFoundError)
+      const afterErr = await acquireConversationLock("session", idErr)
+      expect(afterErr.kind).toBe("held")
+      if (afterErr.kind === "held") fdAfterErr = afterErr.fd
+    } finally {
+      releaseErr()
+      if (fdAfterErr !== undefined) closeLockFd(fdAfterErr)
+    }
+
+    // 2) attachLockHold (warm-spare claim) release path
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-proc-attach-"))
+    const fakeAgy = path.join(tmpDir, "fake-agy")
+    fs.writeFileSync(fakeAgy, "#!/bin/sh\nsleep 30\n")
+    fs.chmodSync(fakeAgy, 0o755)
+    const idAttach = "prod-acp-attach"
+    const second = await acquireConversationLock("session", idAttach)
+    expect(second.kind).toBe("held")
+    if (second.kind !== "held") throw new Error("test lock unavailable")
+    const holdAttach = new LockHold([second.fd])
+    const releaseAttach = holdAttach.ref()!
+    let procAttach: AcpProcess | undefined
+    let fdAfterAttach: number | undefined
+    try {
+      procAttach = new AcpProcess({ cwd: tmpDir, binaryPath: fakeAgy })
+      procAttach.attachLockHold(holdAttach)
+      releaseAttach()
+      expect(await acquireConversationLock("session", idAttach)).toEqual({ kind: "busy" })
+      await procAttach.dispose()
+      const afterAttach = await acquireConversationLock("session", idAttach)
+      expect(afterAttach.kind).toBe("held")
+      if (afterAttach.kind === "held") fdAfterAttach = afterAttach.fd
+    } finally {
+      releaseAttach()
+      if (fdAfterAttach !== undefined) closeLockFd(fdAfterAttach)
+      if (procAttach) await procAttach.dispose().catch(() => {})
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+
+    // 3) stdin EPIPE error while child stays alive still terminates and releases lock on dispose()
+    const tmpEpipe = fs.mkdtempSync(path.join(os.tmpdir(), "acp-proc-epipe-"))
+    const fakeEpipe = path.join(tmpEpipe, "fake-agy")
+    fs.writeFileSync(fakeEpipe, "#!/bin/sh\nsleep 30\n")
+    fs.chmodSync(fakeEpipe, 0o755)
+    const idEpipe = "prod-acp-epipe"
+    const third = await acquireConversationLock("session", idEpipe)
+    expect(third.kind).toBe("held")
+    if (third.kind !== "held") throw new Error("test lock unavailable")
+    const holdEpipe = new LockHold([third.fd])
+    const releaseEpipe = holdEpipe.ref()!
+    let procEpipe: AcpProcess | undefined
+    let fdAfterEpipe: number | undefined
+    try {
+      procEpipe = new AcpProcess({ cwd: tmpEpipe, binaryPath: fakeEpipe, lockHold: holdEpipe })
+      releaseEpipe()
+      ;(procEpipe as any).proc.stdin.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }))
+      expect(procEpipe.isClosed).toBe(true)
+      await procEpipe.dispose()
+      const afterEpipe = await acquireConversationLock("session", idEpipe)
+      expect(afterEpipe.kind).toBe("held")
+      if (afterEpipe.kind === "held") fdAfterEpipe = afterEpipe.fd
+    } finally {
+      releaseEpipe()
+      if (fdAfterEpipe !== undefined) closeLockFd(fdAfterEpipe)
+      if (procEpipe) await procEpipe.dispose().catch(() => {})
+      fs.rmSync(tmpEpipe, { recursive: true, force: true })
+    }
+  })
+
+  test.skipIf(process.platform !== "linux")("claimed warm spare on Linux holds the conversation lock until disposed", async () => {
+    const id = "warm-spare-linux-lock"
+    const ctx = makeMockCtx()
+    let starts = 0
+    const createProc = () => {
+      starts++
+      return {
+        isClosed: false, initialize: async () => ({}), authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: `spare-native-${starts}` }),
+        resumeSession: async ({ sessionId }: any) => ({ sessionId }),
+        setModel: async () => {}, setMode: async () => {},
+        prompt: async () => ({ stopReason: "end_turn" }),
+        closeSession: async () => {}, dispose: async () => {},
+      } as any
+    }
+    const a = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, { createProc })
+    const b = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, { createProc })
+    const headers = { "x-opencode-session-id": id }
+    const prompt = [{ role: "user", content: [{ type: "text", text: "hello" }] }]
+    try {
+      await a.warmSession("")
+      await waitFor(() => (a as any).warmSpare?.proc !== undefined)
+      expect(starts).toBe(1)
+      await readAllParts((await a.createLanguageModel("gemini-4-neon").doStream({ headers, prompt } as any)).stream)
+      expect(starts).toBe(1)
+      const busy = await readAllParts((await b.createLanguageModel("gemini-4-neon").doStream({ headers, prompt } as any)).stream)
+      expect(busy.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "agy_session_busy" } })
+      await a.disposeAll()
+      const ok = await readAllParts((await b.createLanguageModel("gemini-4-neon").doStream({ headers, prompt } as any)).stream)
+      expect(ok.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop" } })
+      expect(starts).toBe(2)
+    } finally {
+      await a.disposeAll()
+      await b.disposeAll()
+    }
+  })
+
+  test.skipIf(process.platform !== "linux")("global-breaker removes stale mapping even after child exit closes the hold", async () => {
+    const id = "breaker-after-exit"
+    const key = `antigravity-acp:session:${id}`
+    const ctx = makeMockCtx({ [key]: "bad-native-id" })
+    let onExitCb: ((code: number | null, signal: NodeJS.Signals | null, tail: string) => void) | undefined
+    const bridge = new SessionBridgeManager(ctx, "/tmp", undefined, {
+      createProc: (opts) => {
+        onExitCb = opts.onExit
+        const state = { closed: false }
+        return {
+          get isClosed() { return state.closed },
+          initialize: async () => ({}),
+          authenticate: async () => ({}),
+          resumeSession: async ({ sessionId }: any) => ({ sessionId }),
+          setModel: async () => {},
+          setMode: async () => {},
+          closeSession: async () => {},
+          notifyCancel: () => {},
+          killImmediate: () => { state.closed = true },
+          dispose: async () => { state.closed = true },
+          prompt: async () => {
+            // Simulate child exiting before prompt rejects (closes s.hold first).
+            state.closed = true
+            onExitCb?.(1, null, "PERMISSION_DENIED (code 403)")
+            throw new Error("API error (attempt 1): PERMISSION_DENIED (code 403): access denied")
+          },
+        } as any
+      },
+    })
+    try {
+      const parts = await readAllParts((await bridge.createLanguageModel("gemini-4-neon").doStream({
+        headers: { "x-opencode-session-id": id },
+        prompt: [{ role: "user", content: [{ type: "text", text: "trigger 403" }] }],
+      } as any)).stream)
+      expect(parts.at(-1)?.type).toBe("error")
+      expect(bridge.isCircuitOpen()).toBe(true)
+      // Wait for the fire-and-forget runStorageRemove to complete after s.hold closed on exit.
+      await waitFor(() => {
+        let val: unknown = "still-there"
+        Effect.runSync(ctx.storage.get(key).pipe(Effect.tap((v) => Effect.sync(() => { val = v }))))
+        return val === undefined
+      })
+      expect(await Effect.runPromise(ctx.storage.get(key))).toBeUndefined()
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test.skipIf(process.platform !== "linux")("closed-hold storage remove does not delete mapping owned by another bridge", async () => {
+    const id = "breaker-contended-after-exit"
+    const key = `antigravity-acp:session:${id}`
+    const ctx = makeMockCtx({ [key]: "other-owner-native" })
+    const bridge = new SessionBridgeManager(ctx, "/tmp", undefined, {
+      createProc: () => ({
+        isClosed: false, initialize: async () => ({}), authenticate: async () => ({}),
+        resumeSession: async ({ sessionId }: any) => ({ sessionId }),
+        setModel: async () => {}, setMode: async () => {},
+        prompt: async () => ({ stopReason: "end_turn" }),
+        closeSession: async () => {}, dispose: async () => {},
+      } as any),
+    })
+    const held = await acquireConversationLock("session", id)
+    expect(held.kind).toBe("held")
+    if (held.kind !== "held") throw new Error("test lock unavailable")
+    try {
+      const session = (bridge as any).getOrCreateSession(id)
+      // Simulate a previously held lock that has already closed.
+      const closedHold = new LockHold([])
+      closedHold.ref()!()
+      session.hold = closedHold
+      await (bridge as any).runStorageRemove(id)
+      expect(await Effect.runPromise(ctx.storage.get(key))).toBe("other-owner-native")
+    } finally {
+      closeLockFd(held.fd)
+      await bridge.disposeAll()
     }
   })
 })
@@ -1471,13 +1809,6 @@ describe("History sanitizer & cross-model context handoff", () => {
     })
 
     await bridge.warmSession("")
-    if (process.platform === "linux") {
-      await new Promise((resolve) => setTimeout(resolve, 20))
-      expect(factoryCalls).toHaveLength(0)
-      expect((bridge as any).warmSpare).toBeUndefined()
-      await bridge.disposeAll()
-      return
-    }
     await waitFor(() => (bridge as any).warmSpare?.proc !== undefined)
     expect(factoryCalls.length).toBe(1)
     const spare = factoryCalls[0]
@@ -1492,17 +1823,16 @@ describe("History sanitizer & cross-model context handoff", () => {
     const parts = await readAllParts(res.stream)
     expect(parts.some((p) => p.type === "error")).toBe(false)
     expect(parts.find((p) => p.type === "finish")?.finishReason?.unified).toBe("stop")
-    const guarded = process.platform === "linux"
-    expect(factoryCalls.length).toBe(guarded ? 2 : 1)
-    expect((bridge as any).warmSpare?.proc).toBe(guarded ? spare : undefined)
-    expect((bridge as any).getOrCreateSession("ses-claim-1").proc).toBe(guarded ? factoryCalls[1] : spare)
-    expect((guarded ? factoryCalls[1] : spare)._prompts).toHaveLength(1)
+    expect(factoryCalls.length).toBe(1)
+    expect((bridge as any).warmSpare).toBeUndefined()
+    expect((bridge as any).getOrCreateSession("ses-claim-1").proc).toBe(spare)
+    expect(spare._prompts).toHaveLength(1)
 
     // Park another spare, then dispose: the unclaimed spare must be disposed, zero leaks.
     await bridge.warmSession("")
     await waitFor(() => (bridge as any).warmSpare?.proc !== undefined)
     expect(factoryCalls.length).toBe(2)
-    const spare2 = guarded ? spare : factoryCalls[1]
+    const spare2 = factoryCalls[1]
     await bridge.disposeAll()
     expect(spare2.disposed).toBe(true)
     expect((bridge as any).warmSpare).toBeUndefined()
@@ -1523,26 +1853,6 @@ describe("History sanitizer & cross-model context handoff", () => {
     await bridge.warmSession("")
     expect(spawns).toBe(0)
     await bridge.disposeAll()
-  })
-
-  test("contextless warm still starts a spare on non-Linux", async () => {
-    const platform = process.platform
-    let starts = 0
-    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp", undefined, {
-      createProc: () => {
-        starts++
-        return { isClosed: false, initialize: async () => ({}), authenticate: async () => ({}), dispose: async () => {} } as any
-      },
-    })
-    try {
-      Object.defineProperty(process, "platform", { value: "darwin" })
-      await bridge.warmSession("")
-      await waitFor(() => (bridge as any).warmSpare?.proc !== undefined)
-      expect(starts).toBe(1)
-    } finally {
-      Object.defineProperty(process, "platform", { value: platform })
-      await bridge.disposeAll()
-    }
   })
 
   test("warmSession does not reinstall after a reset invalidates it", async () => {

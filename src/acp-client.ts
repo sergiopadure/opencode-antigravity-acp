@@ -503,6 +503,7 @@ export class AcpProcess {
   private stderrDecoder = new StringDecoder("utf8")
   private stderrLines: string[] = []
   private closed = false
+  private terminating = false
   private exitNotified = false
   private binary: string
 
@@ -528,7 +529,7 @@ export class AcpProcess {
         buildAgySpawnOptions(options),
       ) as ChildProcessWithoutNullStreams
     } catch (err) {
-      this.unlock?.()
+      this.releaseLock()
       throw err
     }
 
@@ -572,7 +573,8 @@ export class AcpProcess {
 
     this.proc.on("error", (err) => {
       this.closed = true
-      this.unlock?.()
+      this.terminating = true
+      this.releaseLock()
       if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
         this.failAllPending(new AgyNotFoundError(binary))
         return
@@ -582,7 +584,8 @@ export class AcpProcess {
 
     this.proc.on("exit", (code, signal) => {
       this.closed = true
-      this.unlock?.()
+      this.terminating = true
+      this.releaseLock()
       const tail = this.stderrLines.join("\n")
       this.failAllPending(
         new Error(
@@ -594,7 +597,8 @@ export class AcpProcess {
 
     this.proc.on("close", (code, signal) => {
       this.closed = true
-      this.unlock?.()
+      this.terminating = true
+      this.releaseLock()
       const tail = this.stderrLines.join("\n")
       this.failAllPending(
         new Error(
@@ -603,6 +607,23 @@ export class AcpProcess {
       )
       this.notifyExit(code, signal, tail)
     })
+  }
+
+  private releaseLock(): void {
+    const fn = this.unlock
+    this.unlock = undefined
+    fn?.()
+  }
+
+  /** Attach a plugin-held conversation lock to an already-spawned process (e.g. a claimed warm spare). */
+  attachLockHold(hold: LockHold): void {
+    if (this.closed || this.proc.exitCode !== null || this.proc.signalCode !== null) {
+      throw new Error("ACP process is closed")
+    }
+    const next = hold.ref()
+    if (!next) throw new Error("conversation lock was already released")
+    this.releaseLock()
+    this.unlock = next
   }
 
   get isClosed(): boolean {
@@ -978,11 +999,13 @@ export class AcpProcess {
   killImmediate(): void {
     if (this.proc.exitCode !== null || this.proc.signalCode !== null) {
       this.closed = true
+      this.releaseLock()
       this.failAllPending(new Error("AcpProcess halted immediately"))
       this.destroyStreams()
       return
     }
-    if (this.closed) return
+    if (this.terminating) return
+    this.terminating = true
     this.closed = true
     this.failAllPending(new Error("AcpProcess halted immediately"))
     this.signalProcess("SIGTERM")
@@ -1003,11 +1026,13 @@ export class AcpProcess {
   async dispose(): Promise<void> {
     if (this.proc.exitCode !== null || this.proc.signalCode !== null) {
       this.closed = true
+      this.releaseLock()
       this.failAllPending(new Error("AcpProcess disposed"))
       this.destroyStreams()
       return
     }
-    if (this.closed) return
+    if (this.terminating) return
+    this.terminating = true
     this.closed = true
     this.failAllPending(new Error("AcpProcess disposed"))
     try {
@@ -1021,6 +1046,7 @@ export class AcpProcess {
         settled = true
         clearTimeout(timer)
         this.destroyStreams()
+        this.releaseLock()
         resolve()
       }
       const timer = setTimeout(() => {

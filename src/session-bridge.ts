@@ -420,6 +420,7 @@ export class SessionBridgeManager {
   private onStateChanged?: (sessionID: string) => void
   private onCatalogChanged?: () => void
   private discoverModelsFn: (cwd: string) => Promise<readonly AcpDiscoveredModel[]>
+  private readonly flockPath?: string | null
   private createProcFn: (options: AcpProcessOptions) => AcpProcess
   private cooldownsByBucket = new Map<CooldownBucket, { until: number; reason: string }>()
   private cooldownLoadPromise?: Promise<void> | null
@@ -445,20 +446,68 @@ export class SessionBridgeManager {
       readonly discoverModels?: (cwd: string) => Promise<readonly AcpDiscoveredModel[]>
       /** Injectable proc factory for tests; defaults to real `AcpProcess`. */
       readonly createProc?: (options: AcpProcessOptions) => AcpProcess
+      /** Injectable flock binary path for tests (`null` simulates a missing binary). */
+      readonly flockPath?: string | null
     },
   ) {
     this.onStateChanged = onStateChanged
     this.onCatalogChanged = options?.onCatalogChanged
     this.discoverModelsFn = options?.discoverModels ?? ((cwd) => discoverAcpModels(cwd))
-    this.createProcFn = options?.createProc ? (opts) => {
-      const release = opts.lockHold?.ref()
-      try {
-        const proc = options.createProc!({ ...opts, onExit: (...args) => { release?.(); opts.onExit?.(...args) } })
-        const dispose = proc.dispose.bind(proc)
-        proc.dispose = async () => { try { await dispose() } finally { release?.() } }
-        return proc
-      } catch (err) { release?.(); throw err }
-    } : ((opts) => new AcpProcess(opts))
+    this.flockPath = options?.flockPath
+    this.createProcFn = options?.createProc
+      ? (opts) => {
+          let release: (() => void) | undefined
+          const drop = () => {
+            const fn = release
+            release = undefined
+            fn?.()
+          }
+          const attach = (hold: LockHold) => {
+            const next = hold.ref()
+            if (!next) throw new Error("conversation lock was already released")
+            drop()
+            release = next
+          }
+          if (opts.lockHold) attach(opts.lockHold)
+          try {
+            const proc = options.createProc!({
+              ...opts,
+              onExit: (...args) => {
+                drop()
+                opts.onExit?.(...args)
+              },
+            })
+            const dispose = proc.dispose.bind(proc)
+            proc.dispose = async () => {
+              try {
+                await dispose()
+              } finally {
+                drop()
+              }
+            }
+            if (typeof proc.killImmediate === "function") {
+              const killImmediate = proc.killImmediate.bind(proc)
+              proc.killImmediate = () => {
+                try {
+                  killImmediate()
+                } finally {
+                  drop()
+                }
+              }
+            }
+            if (typeof (proc as any).attachLockHold !== "function") {
+              ;(proc as any).attachLockHold = (hold: LockHold) => {
+                if (proc.isClosed) throw new Error("ACP process is closed")
+                attach(hold)
+              }
+            }
+            return proc
+          } catch (err) {
+            drop()
+            throw err
+          }
+        }
+      : (opts) => new AcpProcess(opts)
     if (sharedCatalog && sharedCatalog.length > 0) {
       this.catalog = sharedCatalog
     }
@@ -746,8 +795,8 @@ export class SessionBridgeManager {
    * Pre-warm `agy acp` in the background so the first real turn doesn't pay
    * a cold spawn. With a real session ID the session's own `ensureAcpSession`
    * runs (deduplicated via `s.startLock`); with an empty ID (unsaved new tab)
-   * on non-Linux platforms a spare initialized + authenticated proc is parked
-   * for the first real `ses_...` session to claim. Never throws — the foreground turn surfaces
+   * a spare initialized + authenticated proc is parked for the first real
+   * `ses_...` session to claim. Never throws — the foreground turn surfaces
    * and retries any failure itself.
    *
    * Note: a warm may create the ACP session before `contextSnapshot` exists,
@@ -775,7 +824,7 @@ export class SessionBridgeManager {
       }
       return this.getState(sessionID)
     }
-    if (process.platform !== "linux") void this.ensureWarmSpare().catch(() => {})
+    void this.ensureWarmSpare().catch(() => {})
     return this.getState("")
   }
 
@@ -941,26 +990,37 @@ export class SessionBridgeManager {
     return this.getState(sessionID)
   }
 
-  private async claimReset(s: BridgeSession): Promise<(() => void) | undefined> {
-    const first = await acquireConversationLock("session", s.sessionID)
-    if (first.kind === "unguarded") return undefined
+  private async claimSessionLock(
+    sessionID: string,
+    publishOn?: BridgeSession,
+  ): Promise<(() => void) | undefined> {
+    const first = await acquireConversationLock("session", sessionID, this.flockPath)
+    if (first.kind === "unguarded") {
+      if (publishOn) publishOn.hold = undefined
+      return undefined
+    }
     if (first.kind !== "held") throw new ConversationLockError(first.kind === "busy")
     const hold = new LockHold([first.fd])
     const release = hold.ref()!
     try {
-      const value = await Effect.runPromise(this.ctx.storage.get(`${STORAGE_KEY_PREFIX}${s.sessionID}`))
+      const value = await Effect.runPromise(this.ctx.storage.get(`${STORAGE_KEY_PREFIX}${sessionID}`))
       if (typeof value === "string" && value.length > 0) {
-        const second = await acquireConversationLock("native", value)
-        if (second.kind !== "held") throw new ConversationLockError(second.kind === "busy")
-        hold.add(second.fd)
+        const second = await acquireConversationLock("native", value, this.flockPath)
+        if (second.kind === "busy") throw new ConversationLockError(true)
+        if (second.kind === "unavailable") throw new ConversationLockError(false)
+        if (second.kind === "held") hold.add(second.fd)
       }
-      s.hold = hold
+      if (publishOn) publishOn.hold = hold
       return release
     } catch (err) {
       release()
       if (err instanceof ConversationLockError) throw err
       throw new ConversationLockError(false)
     }
+  }
+
+  private claimReset(s: BridgeSession): Promise<(() => void) | undefined> {
+    return this.claimSessionLock(s.sessionID, s)
   }
 
   async resetSession(sessionID: string): Promise<SessionPublicState> {
@@ -1340,8 +1400,9 @@ export class SessionBridgeManager {
   }
 
   private async runStorageSet(sessionID: string, acpSessionId: string): Promise<void> {
-    const claim = this.sessions.get(sessionID)?.hold?.ref()
-    if (process.platform === "linux" && !claim) return
+    const s = this.sessions.get(sessionID)
+    const claim = s?.hold?.ref()
+    if (s?.hold && !claim) return
     try {
       await Effect.runPromise(
         this.ctx.storage.set(`${STORAGE_KEY_PREFIX}${sessionID}`, acpSessionId),
@@ -1350,8 +1411,18 @@ export class SessionBridgeManager {
   }
 
   private async runStorageRemove(sessionID: string): Promise<void> {
-    const claim = this.sessions.get(sessionID)?.hold?.ref()
-    if (process.platform === "linux" && !claim) return
+    const s = this.sessions.get(sessionID)
+    let claim = s?.hold?.ref()
+    if (s?.hold && !claim) {
+      // Hold already closed (e.g. child exited before global-breaker cleanup):
+      // take a short-lived lock so a stale mapping is still cleared unless
+      // another instance has already claimed the conversation.
+      try {
+        claim = await this.claimSessionLock(sessionID)
+      } catch {
+        return
+      }
+    }
     try {
       await Effect.runPromise(this.ctx.storage.remove(`${STORAGE_KEY_PREFIX}${sessionID}`))
     } catch {} finally { claim?.() }
@@ -1414,6 +1485,7 @@ export class SessionBridgeManager {
                 },
               ]
             : []
+          const refreshClaim = s.hold?.ref()
           try {
             if (!proc.isClosed && staleId) {
               await proc.closeSession(staleId).catch(() => {})
@@ -1430,6 +1502,7 @@ export class SessionBridgeManager {
               s.lastModeApplied = s.mode
             }
             await this.runStorageSet(s.sessionID, s.acpSessionId)
+            if (proc.isClosed) throw new Error("ACP process exited during session refresh")
             this.notifyChanged(s.sessionID)
             return { proc, acpSessionId: s.acpSessionId, freshSession: true }
           } catch {
@@ -1439,6 +1512,8 @@ export class SessionBridgeManager {
             s.acpToolsSignature = undefined
             s.lastModelId = undefined
             s.lastModeApplied = undefined
+          } finally {
+            refreshClaim?.()
           }
         } else {
           return { proc: s.proc, acpSessionId: s.acpSessionId, freshSession: false }
@@ -1492,14 +1567,17 @@ export class SessionBridgeManager {
       releaseStart = hold?.ref()
       let newHold = false
       if (!releaseStart) {
-        const result = await acquireConversationLock("session", s.sessionID)
+        const result = await acquireConversationLock("session", s.sessionID, this.flockPath)
         if (result.kind === "busy") throw new ConversationLockError(true)
         if (result.kind === "unavailable") throw new ConversationLockError(false)
         if (result.kind === "held") {
           hold = new LockHold([result.fd])
           releaseStart = hold.ref()
           newHold = true
-        } else hold = undefined
+        } else {
+          hold = undefined
+          s.hold = undefined
+        }
       }
       throwIfStale()
       let storedId: string | undefined
@@ -1510,10 +1588,10 @@ export class SessionBridgeManager {
         } catch { throw new ConversationLockError(false) }
         throwIfStale()
         if (newHold && storedId) {
-          const result = await acquireConversationLock("native", storedId)
+          const result = await acquireConversationLock("native", storedId, this.flockPath)
           if (result.kind === "busy") throw new ConversationLockError(true)
-          if (result.kind !== "held") throw new ConversationLockError(false)
-          hold.add(result.fd)
+          if (result.kind === "unavailable") throw new ConversationLockError(false)
+          if (result.kind === "held") hold.add(result.fd)
           throwIfStale()
         }
       }
@@ -1531,7 +1609,7 @@ export class SessionBridgeManager {
       if (s.proc && !s.proc.isClosed) {
         proc = s.proc
         reusedLiveProc = true
-      } else if (!hold && spare && !spare.proc.isClosed && spare.cwd === s.cwd && !spare.holder.owner) {
+      } else if (spare && !spare.proc.isClosed && spare.cwd === s.cwd && !spare.holder.owner) {
         this.warmSpare = undefined
         spare.holder.owner = s
         proc = spare.proc
@@ -1552,6 +1630,9 @@ export class SessionBridgeManager {
       this.activeProcs.add(proc)
 
       try {
+        if ((claimedSpare || (reusedLiveProc && newHold)) && hold) {
+          proc.attachLockHold(hold)
+        }
         if (!claimedSpare && !reusedLiveProc) {
           await proc.initialize()
           if (this.disposed) throw new PluginDisposedError()
