@@ -298,6 +298,16 @@ export function isModeAck(res: unknown, mode: string): boolean {
   return [r.currentModeId, r.modes?.currentModeId, r.modeId].every((v) => v === undefined || v === mode)
 }
 
+function pickAutoFallbackMode(previousMode: AcpMode, availableModes: readonly AcpMode[]): AcpMode {
+  const candidates = availableModes.filter((m) => m !== "auto")
+  if (candidates.length > 0) {
+    if (previousMode !== "auto" && candidates.includes(previousMode)) return previousMode
+    if (candidates.includes("default")) return "default"
+    return candidates[0]!
+  }
+  return previousMode !== "auto" ? previousMode : "default"
+}
+
 const MODEL_FALLBACK_CODES: readonly number[] = [-32601, -32602]
 
 function mayFallBackToConfigOption(err: unknown): boolean {
@@ -1145,20 +1155,34 @@ export class SessionBridgeManager {
 
   async setCodeMode(sessionID: string, codeModeEnabled: boolean): Promise<SessionPublicState> {
     const s = this.getOrCreateSession(sessionID)
-    s.codeModeEnabled = codeModeEnabled
-    if (s.contextSnapshot) {
-      const { mcpDescriptors, mcpSafeToOriginal } = codeModeEnabled
-        ? buildDescriptors(s.contextSnapshot.tools, false)
-        : { mcpDescriptors: [], mcpSafeToOriginal: new Map<string, string>() }
-      s.contextSnapshot = {
-        ...s.contextSnapshot,
-        mcpDescriptors,
-        mcpSafeToOriginal,
+    const prev = s.modeLock
+    let release!: () => void
+    const mine = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    s.modeLock = mine
+    // Only yield when a mode operation is actually in flight so startGeneration
+    // invalidates synchronously when setCodeMode races startup with no pending setMode.
+    if (prev) await prev.catch(() => {})
+    try {
+      s.codeModeEnabled = codeModeEnabled
+      if (s.contextSnapshot) {
+        const { mcpDescriptors, mcpSafeToOriginal } = codeModeEnabled
+          ? buildDescriptors(s.contextSnapshot.tools, false)
+          : { mcpDescriptors: [], mcpSafeToOriginal: new Map<string, string>() }
+        s.contextSnapshot = {
+          ...s.contextSnapshot,
+          mcpDescriptors,
+          mcpSafeToOriginal,
+        }
       }
+      // Reset ACP session so agy re-fetches MCP tools/list cleanly on next turn
+      await this.resetSession(sessionID)
+      return this.getState(sessionID)
+    } finally {
+      if (s.modeLock === mine) s.modeLock = undefined
+      release()
     }
-    // Reset ACP session so agy re-fetches MCP tools/list cleanly on next turn
-    await this.resetSession(sessionID)
-    return this.getState(sessionID)
   }
 
   async resetSession(sessionID: string): Promise<SessionPublicState> {
@@ -1991,7 +2015,7 @@ export class SessionBridgeManager {
     let modeNotice: string | undefined
 
     if (mode === "auto" && availableModes.length > 0 && !availableModes.includes("auto")) {
-      const fallback: AcpMode = s.previousMode !== "auto" ? s.previousMode : "default"
+      const fallback = pickAutoFallbackMode(s.previousMode, availableModes)
       mode = fallback
       modeNotice = `Antigravity did not advertise "auto" mode; kept "${fallback}" mode.`
     }
@@ -2001,8 +2025,8 @@ export class SessionBridgeManager {
       ack = await proc.setMode(acpSessionId, mode)
     } catch (err) {
       if (mode === "auto" && (err as { acpCode?: unknown })?.acpCode === -32602) {
-        const fallback: AcpMode = s.previousMode !== "auto" ? s.previousMode : "default"
         availableModes = availableModes.filter((m) => m !== "auto")
+        const fallback = pickAutoFallbackMode(s.previousMode, availableModes)
         modeNotice = `Antigravity refused "auto" mode; kept "${fallback}" mode.`
         mode = fallback
         try {

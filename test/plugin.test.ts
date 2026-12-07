@@ -4495,4 +4495,97 @@ rl.on("line", (line) => {
     ])
     await bridge.disposeAll()
   })
+
+  test("concurrent setCodeMode serializes with live setMode so the requested mode survives child replacement", async () => {
+    let releasePlanAck!: () => void
+    let planAckPending = false
+    const { bridge, calls, runTurn } = makeModeBridge({
+      onSetMode: async (idx, _sid, modeId) => {
+        if (idx === 0 && modeId === "plan") {
+          planAckPending = true
+          await new Promise<void>((r) => {
+            releasePlanAck = r
+          })
+        }
+        return {}
+      },
+    })
+
+    // Start in default "auto" mode with Code Mode enabled.
+    await runTurn()
+    expect(bridge.getState(SID).mode).toBe("auto")
+    expect(bridge.getState(SID).codeModeEnabled).toBe(true)
+
+    // User clicks Plan, then toggles Code Mode while setMode("plan") is still pending.
+    const modePromise = bridge.setMode(SID, "plan")
+    await waitFor(() => planAckPending)
+    const codeModePromise = bridge.setCodeMode(SID, false)
+    await new Promise((r) => setTimeout(r, 20))
+    releasePlanAck()
+
+    const [modeState, codeModeState] = await Promise.all([modePromise, codeModePromise])
+    expect(modeState.lastError).toBeNull()
+    expect(codeModeState.lastError).toBeNull()
+    expect(codeModeState.codeModeEnabled).toBe(false)
+    expect(bridge.getState(SID).mode).toBe("plan")
+
+    // Next turn spawns replacement child (idx 1): must start in "plan", not revert to "auto".
+    const parts = await runTurn()
+    expect(parts.find((p) => p.type === "finish")?.finishReason).toEqual({
+      unified: "stop",
+      raw: "end_turn",
+    })
+    expect(bridge.getState(SID).mode).toBe("plan")
+    expect(calls.setModes.filter((m) => m.idx === 1).map((m) => m.modeId)).toEqual(["plan"])
+    await bridge.disposeAll()
+  })
+
+  test("auto fallback chooses an advertised mode when previousMode is not advertised (both omitted and -32602 refusal)", async () => {
+    // Case A: auto omitted from advertised ["default", "plan"] after user previously selected "accept-edits".
+    {
+      const { bridge, calls, runTurn } = makeModeBridge({
+        newResult: () => ({ modes: { availableModes: [{ id: "default" }, { id: "plan" }] } }),
+        onSetMode: async (_idx, _sid, modeId) => {
+          if (modeId !== "default" && modeId !== "plan") throw acpErr(-32602, "unsupported mode")
+          return {}
+        },
+      })
+      await bridge.setMode(SID, "accept-edits")
+      await bridge.setMode(SID, "auto")
+      const parts = await runTurn()
+      expect(parts.find((p) => p.type === "finish")?.finishReason).toEqual({
+        unified: "stop",
+        raw: "end_turn",
+      })
+      const st = bridge.getState(SID)
+      expect(st.mode).toBe("default")
+      expect(st.modeNotice).toContain("default")
+      expect(calls.setModes.map((m) => m.modeId)).toEqual(["default"])
+      await bridge.disposeAll()
+    }
+
+    // Case B: auto advertised alongside only ["plan"], then refused with -32602 after previousMode was "accept-edits".
+    {
+      const { bridge, calls, runTurn } = makeModeBridge({
+        newResult: () => ({ modes: { availableModes: [{ id: "auto" }, { id: "plan" }] } }),
+        onSetMode: async (_idx, _sid, modeId) => {
+          if (modeId !== "plan") throw acpErr(-32602, "unsupported mode")
+          return {}
+        },
+      })
+      await bridge.setMode(SID, "accept-edits")
+      await bridge.setMode(SID, "auto")
+      const parts = await runTurn()
+      expect(parts.find((p) => p.type === "finish")?.finishReason).toEqual({
+        unified: "stop",
+        raw: "end_turn",
+      })
+      const st = bridge.getState(SID)
+      expect(st.mode).toBe("plan")
+      expect(st.availableModes).toEqual(["plan"])
+      expect(st.modeNotice).toContain("plan")
+      expect(calls.setModes.map((m) => m.modeId)).toEqual(["auto", "plan"])
+      await bridge.disposeAll()
+    }
+  })
 })
