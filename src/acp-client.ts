@@ -13,6 +13,19 @@ export class AgyNotFoundError extends Error {
   }
 }
 
+export class AcpExitedError extends Error {
+  constructor(
+    readonly exitCode: number | null,
+    readonly signal: NodeJS.Signals | null,
+    tail?: string,
+  ) {
+    super(
+      `agy acp exited unexpectedly (code=${exitCode}, signal=${signal})${tail ? `\n${tail}` : ""}`,
+    )
+    this.name = "AcpExitedError"
+  }
+}
+
 // Quota is recognised only from the structured ACP error (data.status), never from message text or a bare code.
 export function isStructuredQuotaError(err: unknown): boolean {
   const data = (err as { acpData?: unknown } | null | undefined)?.acpData
@@ -587,22 +600,14 @@ export class AcpProcess {
     this.proc.on("exit", (code, signal) => {
       this.closed = true
       const tail = this.stderrLines.join("\n")
-      this.failAllPending(
-        new Error(
-          `agy acp exited unexpectedly (code=${code}, signal=${signal})${tail ? `\n${tail}` : ""}`,
-        ),
-      )
+      this.failAllPending(new AcpExitedError(code, signal, tail))
       this.notifyExit(code, signal, tail)
     })
 
     this.proc.on("close", (code, signal) => {
       this.closed = true
       const tail = this.stderrLines.join("\n")
-      this.failAllPending(
-        new Error(
-          `agy acp exited unexpectedly (code=${code}, signal=${signal})${tail ? `\n${tail}` : ""}`,
-        ),
-      )
+      this.failAllPending(new AcpExitedError(code, signal, tail))
       this.notifyExit(code, signal, tail)
     })
   }

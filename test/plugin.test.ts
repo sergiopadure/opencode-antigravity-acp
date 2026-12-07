@@ -4,6 +4,7 @@ import os from "node:os"
 import path from "node:path"
 import { Effect, Stream } from "effect"
 import {
+  AcpExitedError,
   AgyNotFoundError,
   FALLBACK_MODELS,
   buildAgySpawnEnv,
@@ -36,6 +37,8 @@ import { McpRelayServer } from "../src/mcp-relay.js"
 import { elicitationToQuestions, parseQuestionToolAnswers } from "../src/question-bridge.js"
 import {
   SessionBridgeManager,
+  extractAdvertisedModes,
+  isModeAck,
   quotaBucketForModel,
   resetSharedCatalogForTests,
 } from "../src/session-bridge.js"
@@ -196,7 +199,7 @@ describe("SessionBridgeManager native ACP tool results", () => {
       createProc: () => ({
         isClosed: false, initialize: async () => ({}), authenticate: async () => ({}),
         newSession: async () => ({ sessionId: "acp-relay" }), setModel: async () => {},
-        setMode: async () => {}, notifyCancel: () => {}, dispose: async () => {},
+        setMode: async () => ({}), notifyCancel: () => {}, dispose: async () => {},
         prompt: () => prompt,
       } as any),
     })
@@ -252,7 +255,7 @@ describe("SessionBridgeManager native ACP tool results", () => {
         authenticate: async () => ({}),
         newSession: async () => ({ sessionId: "acp-native-tools" }),
         setModel: async () => {},
-        setMode: async () => {},
+        setMode: async () => ({}),
         notifyCancel: () => {},
         dispose: async () => {},
         prompt: async (sessionId: string) => {
@@ -1057,7 +1060,8 @@ describe("History sanitizer & cross-model context handoff", () => {
         authenticate: async () => ({}),
         newSession: async () => ({ sessionId: `acp-fan-${callIndex}` }),
         resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-        setMode: async () => {},
+        setModel: async () => ({}),
+        setMode: async () => ({}),
         setConfigOption: async () => {},
         closeSession: async () => {},
         notifyCancel: () => {},
@@ -1130,7 +1134,8 @@ describe("History sanitizer & cross-model context handoff", () => {
           return { sessionId: `acp-${callIndex}` }
         },
         resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-        setMode: async () => {},
+        setModel: async () => ({}),
+        setMode: async () => ({}),
         setConfigOption: async () => {},
         closeSession: async () => {},
         notifyCancel: () => {},
@@ -1191,7 +1196,7 @@ describe("History sanitizer & cross-model context handoff", () => {
         newSession: async () => ({ sessionId: "acp-warm-1" }),
         resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
         setModel: async () => {},
-        setMode: async () => {},
+        setMode: async () => ({}),
         setConfigOption: async () => {},
         closeSession: async () => {},
         notifyCancel: () => {},
@@ -1253,7 +1258,7 @@ describe("History sanitizer & cross-model context handoff", () => {
         },
         resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
         setModel: async () => {},
-        setMode: async () => {},
+        setMode: async () => ({}),
         setConfigOption: async () => {},
         closeSession: async () => {},
         notifyCancel: () => {},
@@ -1323,7 +1328,8 @@ describe("History sanitizer & cross-model context handoff", () => {
         authenticate: async () => ({}),
         newSession: async () => ({ sessionId: "acp-claimed-1" }),
         resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-        setMode: async () => {},
+        setModel: async () => ({}),
+        setMode: async () => ({}),
         setConfigOption: async () => {},
         closeSession: async () => {},
         notifyCancel: () => {},
@@ -1414,7 +1420,8 @@ describe("History sanitizer & cross-model context handoff", () => {
         authenticate: async () => ({}),
         newSession: async () => ({ sessionId: `acp-warm-${callIndex}` }),
         resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-        setMode: async () => {},
+        setModel: async () => ({}),
+        setMode: async () => ({}),
         setConfigOption: async () => {},
         closeSession: async () => {},
         notifyCancel: () => {},
@@ -1482,7 +1489,7 @@ describe("History sanitizer & cross-model context handoff", () => {
         setModel: async (sid: string, modelId: string) => {
           state.setModels.push(modelId)
         },
-        setMode: async () => {},
+        setMode: async () => ({}),
         setConfigOption: async () => {},
         closeSession: async () => {},
         notifyCancel: () => {},
@@ -1576,7 +1583,7 @@ describe("History sanitizer & cross-model context handoff", () => {
         newSession: async () => ({ sessionId: "acp-fatal-1" }),
         resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
         setModel: async () => {},
-        setMode: async () => {},
+        setMode: async () => ({}),
         setConfigOption: async () => {},
         closeSession: async () => {},
         notifyCancel: () => {},
@@ -1697,7 +1704,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
       setModel: async (_sid: string, modelId: string) => {
         state.setModels.push(modelId)
       },
-      setMode: async () => {},
+      setMode: async () => ({}),
       setConfigOption: async () => {},
       closeSession: async () => {},
       notifyCancel: () => {},
@@ -1763,7 +1770,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
           authenticate: async () => ({}),
           newSession: async () => ({ sessionId: `acp-race-${callIndex}` }),
           resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-          setMode: async () => {},
+          setMode: async () => ({}),
           setConfigOption: async () => {},
           closeSession: async () => {},
           notifyCancel: () => {},
@@ -2000,7 +2007,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
           newSession: async () => ({ sessionId: "acp-settle-1" }),
           resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
           setModel: async () => {},
-          setMode: async () => {},
+          setMode: async () => ({}),
           setConfigOption: async () => {},
           closeSession: async () => {},
           notifyCancel: () => {},
@@ -2069,7 +2076,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
           newSession: async () => ({ sessionId: `acp-hang-${factoryCalls.length}` }),
           resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
           setModel: async () => {},
-          setMode: async () => {},
+          setMode: async () => ({}),
           setConfigOption: async () => {},
           closeSession: async () => {},
           notifyCancel: () => {},
@@ -2321,7 +2328,7 @@ describe("Remaining fixes regression", () => {
           authenticate: async () => ({}),
           newSession: async () => ({ sessionId: `acp-lru-${idx}` }),
           resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-          setMode: async () => {},
+          setMode: async () => ({}),
           setConfigOption: async () => {},
           closeSession: async () => {},
           notifyCancel: () => {},
@@ -2370,7 +2377,7 @@ describe("Remaining fixes regression", () => {
           authenticate: async () => ({}),
           newSession: async () => ({ sessionId: `acp-fg-${idx}` }),
           resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-          setMode: async () => {},
+          setMode: async () => ({}),
           setConfigOption: async () => {},
           setModel: async () => {
             await new Promise((r) => setTimeout(r, 50))
@@ -2520,7 +2527,7 @@ describe("CodeRabbit final 8 findings", () => {
         newSession: async () => ({ sessionId: "acp-recheck-1" }),
         resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
         setModel: async () => {},
-        setMode: async () => {},
+        setMode: async () => ({}),
         setConfigOption: async () => {},
         closeSession: async () => {},
         notifyCancel: () => {},
@@ -2598,7 +2605,7 @@ describe("CodeRabbit final 8 findings", () => {
             await bridgeRef.resetSession("ses-reval-1")
           }
         },
-        setMode: async () => {},
+        setMode: async () => ({}),
         setConfigOption: async () => {},
         closeSession: async () => {},
         notifyCancel: () => {},
@@ -2655,7 +2662,7 @@ describe("CodeRabbit final 8 findings", () => {
         throw Object.assign(new Error("session gone"), { acpCode: -32002 })
       },
       setModel: async () => {},
-      setMode: async () => {},
+      setMode: async () => ({}),
       setConfigOption: async () => {},
       closeSession: async () => {},
       notifyCancel: () => {},
@@ -2727,7 +2734,7 @@ describe("Token/context window usage reporting", () => {
           newSession: async () => ({ sessionId: "acp-usage-1" }),
           resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
           setModel: async () => {},
-          setMode: async () => {},
+          setMode: async () => ({}),
           setConfigOption: async () => {},
           closeSession: async () => {},
           notifyCancel: () => {},
@@ -2983,7 +2990,7 @@ describe("Antigravity questions via OpenCode's question tool", () => {
           authenticate: async () => ({}),
           newSession: async () => ({ sessionId: "acp-question" }),
           setModel: async () => {},
-          setMode: async () => {},
+          setMode: async () => ({}),
           notifyCancel: () => {},
           cancel: async () => {},
           closeSession: async () => {},
@@ -3295,7 +3302,7 @@ describe("Auxiliary session hooks, fallback title, parameterized data: URIs", ()
             newSession: async () => ({ sessionId: "acp-title-1" }),
             resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
             setModel: async () => {},
-            setMode: async () => {},
+            setMode: async () => ({}),
             setConfigOption: async () => {},
             closeSession: async () => {},
             notifyCancel: () => {},
@@ -3450,7 +3457,7 @@ describe("session/resume results and errors, cached catalog on empty discovery",
           setModel: async () => {
             await extra?.onSetModel?.(holder.bridge!)
           },
-          setMode: async () => {},
+          setMode: async () => ({}),
           setConfigOption: async () => {},
           closeSession: async () => {},
           notifyCancel: () => {},
@@ -3613,5 +3620,539 @@ rl.on("line", (line) => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }
+  })
+})
+
+describe("explicit mode/model acknowledgements, setMode serialization, and unsupported auto gating", () => {
+  const SID = "oc-mode-1"
+
+  const acpErr = (code: number, message = "ACP error", data?: unknown) =>
+    Object.assign(new Error(`${message} (ACP code ${code})`), { acpCode: code, acpData: data })
+
+  function makeModeBridge(opts: {
+    storage?: Record<string, string>
+    newResult?: (idx: number) => Record<string, unknown>
+    resumeResult?: (idx: number, sid: string) => Record<string, unknown>
+    onInitialize?: (idx: number) => Promise<void>
+    onSetMode?: (idx: number, sid: string, modeId: string, proc: any) => Promise<unknown>
+    onSetModel?: (idx: number, sid: string, modelId: string) => Promise<unknown>
+    onSetConfigOption?: (idx: number, sid: string, configId: string, value: string) => Promise<unknown>
+    onPrompt?: (idx: number, sid: string) => Promise<{ stopReason: string }>
+  } = {}) {
+    const store = new Map<string, string>(Object.entries(opts.storage ?? {}))
+    const ctx = {
+      location: { directory: "/tmp" },
+      storage: {
+        get: (k: string) => Effect.succeed(store.get(k)),
+        set: (k: string, v: unknown) => Effect.sync(() => void store.set(k, String(v))),
+        remove: (k: string) => Effect.sync(() => void store.delete(k)),
+      },
+      permission: { assert: () => Effect.void },
+    } as any
+
+    const calls = {
+      spawns: 0,
+      setModes: [] as Array<{ idx: number; sid: string; modeId: string }>,
+      setModels: [] as Array<{ idx: number; sid: string; modelId: string }>,
+      setConfigs: [] as Array<{ idx: number; sid: string; configId: string; value: string }>,
+      prompts: [] as Array<{ idx: number; sid: string }>,
+      disposed: [] as number[],
+    }
+    const procs: Array<{ proc: any; emitExit: (code: number | null) => void }> = []
+
+    const createProc = (procOpts: any) => {
+      const idx = calls.spawns++
+      const proc: any = {
+        isClosed: false,
+        initialize: async () => {
+          if (opts.onInitialize) await opts.onInitialize(idx)
+          return {}
+        },
+        authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: `acp-${idx + 1}`, ...(opts.newResult?.(idx) ?? {}) }),
+        resumeSession: async (p: any) =>
+          opts.resumeResult ? opts.resumeResult(idx, p.sessionId) : { sessionId: p.sessionId },
+        setMode: async (sid: string, modeId: string) => {
+          calls.setModes.push({ idx, sid, modeId })
+          return opts.onSetMode ? opts.onSetMode(idx, sid, modeId, proc) : {}
+        },
+        setModel: async (sid: string, modelId: string) => {
+          calls.setModels.push({ idx, sid, modelId })
+          return opts.onSetModel ? opts.onSetModel(idx, sid, modelId) : {}
+        },
+        setConfigOption: async (sid: string, configId: string, value: string) => {
+          calls.setConfigs.push({ idx, sid, configId, value })
+          return opts.onSetConfigOption ? opts.onSetConfigOption(idx, sid, configId, value) : {}
+        },
+        prompt: async (sid: string) => {
+          calls.prompts.push({ idx, sid })
+          return opts.onPrompt ? opts.onPrompt(idx, sid) : { stopReason: "end_turn" }
+        },
+        notifyCancel: () => {},
+        closeSession: async () => ({}),
+        dispose: async () => {
+          if (!proc.isClosed) {
+            proc.isClosed = true
+            calls.disposed.push(idx)
+          }
+        },
+      }
+      procs.push({
+        proc,
+        emitExit: (code) => {
+          proc.isClosed = true
+          procOpts.onExit?.(code, null, "")
+        },
+      })
+      return proc
+    }
+
+    const bridge = new SessionBridgeManager(ctx, "/tmp", undefined, { createProc })
+    bridge.updateContextSnapshot(SID, { systemText: "", agent: "code-agent", tools: {} })
+
+    const runTurn = async (model = "gemini-4-neon", variant = "high") => {
+      const lm = bridge.createLanguageModel(model)
+      const { stream } = await lm.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+        headers: { "x-opencode-session-id": SID, "x-opencode-variant": variant },
+      } as any)
+      return readAllParts(stream)
+    }
+
+    return { bridge, store, calls, procs, runTurn }
+  }
+
+  test("extractAdvertisedModes and isModeAck validate advertised lists and ack shapes", () => {
+    expect(extractAdvertisedModes(undefined)).toBeUndefined()
+    expect(extractAdvertisedModes({})).toBeUndefined()
+    expect(
+      extractAdvertisedModes({
+        modes: {
+          availableModes: [{ id: "default" }, { value: "plan" }, { id: "unknown" }, { id: "default" }],
+        },
+      }),
+    ).toEqual(["default", "plan"])
+    expect(
+      extractAdvertisedModes({
+        configOptions: [
+          { id: "model", options: [{ value: "m1" }] },
+          { id: "mode", options: [{ value: "accept-edits" }, { id: "auto" }] },
+        ],
+      }),
+    ).toEqual(["accept-edits", "auto"])
+
+    expect(isModeAck({}, "default")).toBe(true)
+    expect(isModeAck({ currentModeId: "plan" }, "plan")).toBe(true)
+    expect(isModeAck({ modes: { currentModeId: "auto" } }, "auto")).toBe(true)
+    expect(isModeAck({ modeId: "accept-edits" }, "accept-edits")).toBe(true)
+    expect(isModeAck(undefined, "default")).toBe(false)
+    expect(isModeAck(null, "default")).toBe(false)
+    expect(isModeAck("ok", "default")).toBe(false)
+    expect(isModeAck([], "default")).toBe(false)
+    expect(isModeAck({ currentModeId: null }, "default")).toBe(false)
+    expect(isModeAck({ modes: { currentModeId: null } }, "default")).toBe(false)
+    expect(isModeAck({ currentModeId: "other" }, "plan")).toBe(false)
+  })
+
+  test("explicitly acknowledges 'default' mode before first prompt on both new and resumed sessions", async () => {
+    for (const resume of [false, true]) {
+      const { bridge, calls, runTurn } = makeModeBridge(
+        resume ? { storage: { [`antigravity-acp:session:${SID}`]: "acp-stored" } } : {},
+      )
+      await bridge.setMode(SID, "default")
+      const parts = await runTurn()
+      expect(parts.find((p) => p.type === "finish")?.finishReason?.unified).toBe("stop")
+      expect(calls.setModes).toEqual([{ idx: 0, sid: resume ? "acp-stored" : "acp-1", modeId: "default" }])
+      expect(calls.prompts).toHaveLength(1)
+      await bridge.disposeAll()
+    }
+  })
+
+  for (const [label, ackFn] of [
+    ["error response", async () => { throw acpErr(-32602, "mode refused") }],
+    ["mismatched currentModeId", async () => ({ currentModeId: "other" })],
+    ["explicit null currentModeId", async () => ({ currentModeId: null })],
+    ["null ack", async () => null],
+  ] as const) {
+    test(`unacknowledged startup mode (${label}) fails closed with clean stop and no prompt`, async () => {
+      const { bridge, calls, runTurn } = makeModeBridge({ onSetMode: ackFn })
+      await bridge.setMode(SID, "plan")
+      const parts = await runTurn()
+      const text = parts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")
+      expect(text).toContain('did not acknowledge mode "plan"')
+      expect(parts.some((p) => p.type === "error")).toBe(false)
+      expect(parts.find((p) => p.type === "finish")?.finishReason).toEqual({
+        unified: "stop",
+        raw: "mode_not_acknowledged",
+      })
+      expect(calls.prompts).toHaveLength(0)
+      expect(calls.disposed).toEqual([0])
+      expect(bridge.getState(SID).connected).toBe(false)
+      await bridge.disposeAll()
+    })
+  }
+
+  test("overlapping setMode calls are serialized so out-of-order replies cannot desync state", async () => {
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>((r) => {
+      releaseFirst = r
+    })
+    let firstInFlight = false
+    const completed: string[] = []
+    const { bridge, calls, runTurn } = makeModeBridge({
+      onSetMode: async (_idx, _sid, modeId) => {
+        if (modeId === "accept-edits") {
+          firstInFlight = true
+          await firstGate
+        }
+        completed.push(modeId)
+        return {}
+      },
+    })
+    await runTurn()
+    const p1 = bridge.setMode(SID, "accept-edits")
+    await waitFor(() => firstInFlight)
+    const p2 = bridge.setMode(SID, "plan")
+    // Second RPC must not start until first finishes.
+    await new Promise((r) => setTimeout(r, 25))
+    expect(calls.setModes.map((m) => m.modeId)).toEqual(["auto", "accept-edits"])
+    releaseFirst()
+    const [st1, st2] = await Promise.all([p1, p2])
+    expect(completed).toEqual(["auto", "accept-edits", "plan"])
+    expect(st1.mode).toBe("accept-edits")
+    expect(st2.mode).toBe("plan")
+    expect(bridge.getState(SID).mode).toBe("plan")
+    await bridge.disposeAll()
+  })
+
+  test("live setMode failure mid-turn ends active turn once with clean stop and keeps last acknowledged mode", async () => {
+    let releasePrompt!: () => void
+    let promptStarted = false
+    const { bridge, calls, procs } = makeModeBridge({
+      onSetMode: async (_idx, _sid, modeId) => {
+        if (modeId === "plan") {
+          procs[0]!.emitExit(3)
+          throw new AcpExitedError(3, null)
+        }
+        return {}
+      },
+      onPrompt: () => {
+        promptStarted = true
+        return new Promise((resolve) => {
+          releasePrompt = () => resolve({ stopReason: "end_turn" })
+        })
+      },
+    })
+    await bridge.setMode(SID, "default")
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const { stream } = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      headers: { "x-opencode-session-id": SID, "x-opencode-variant": "high" },
+    } as any)
+    const reading = readAllParts(stream)
+    await waitFor(() => promptStarted)
+
+    const st = await bridge.setMode(SID, "plan")
+    expect(st.mode).toBe("default")
+    expect(st.connected).toBe(false)
+    expect(st.busy).toBe(false)
+    expect(st.lastError).toContain('did not acknowledge mode "plan"')
+
+    const parts = await reading
+    expect(parts.some((p) => p.type === "error")).toBe(false)
+    expect(parts.filter((p) => p.type === "finish")).toHaveLength(1)
+    expect(parts.find((p) => p.type === "finish")?.finishReason).toEqual({
+      unified: "stop",
+      raw: "mode_not_acknowledged",
+    })
+    expect(calls.prompts).toHaveLength(1)
+    releasePrompt?.()
+    await bridge.disposeAll()
+  })
+
+  test("unadvertised auto mode falls back on startup and is gated live without killing the child", async () => {
+    const { bridge, calls, runTurn } = makeModeBridge({
+      newResult: () => ({ modes: { availableModes: [{ id: "default" }, { id: "accept-edits" }, { id: "plan" }] } }),
+    })
+    // Default mode is "auto", but child advertises only default/accept-edits/plan -> falls back to "default" with notice.
+    const parts = await runTurn()
+    expect(parts.find((p) => p.type === "finish")?.finishReason?.unified).toBe("stop")
+    const st1 = bridge.getState(SID)
+    expect(st1.mode).toBe("default")
+    expect(st1.availableModes).toEqual(["default", "accept-edits", "plan"])
+    expect(st1.modeNotice).toContain("auto")
+    expect(st1.connected).toBe(true)
+    expect(calls.setModes.map((m) => m.modeId)).toEqual(["default"])
+
+    // Live setMode("auto") while unadvertised does not send RPC and keeps child connected.
+    const st2 = await bridge.setMode(SID, "auto")
+    expect(st2.mode).toBe("default")
+    expect(st2.connected).toBe(true)
+    expect(st2.modeNotice).toContain("auto")
+    expect(calls.setModes.map((m) => m.modeId)).toEqual(["default"])
+
+    // resetSession clears availableModes and modeNotice so a later child does not inherit them.
+    const stReset = await bridge.resetSession(SID)
+    expect(stReset.availableModes).toBeUndefined()
+    expect(stReset.modeNotice).toBeUndefined()
+    await bridge.disposeAll()
+  })
+
+  test("live and startup -32602 refusal of auto falls back to previous mode with notice without failing the turn", async () => {
+    let releasePrompt!: () => void
+    let promptStarted = false
+    const { bridge, calls } = makeModeBridge({
+      newResult: () => ({ modes: { availableModes: [{ id: "auto" }, { id: "accept-edits" }, { id: "default" }] } }),
+      onSetMode: async (_idx, _sid, modeId) => {
+        if (modeId === "auto") throw acpErr(-32602, "auto disabled")
+        return {}
+      },
+      onPrompt: () => {
+        promptStarted = true
+        return new Promise((resolve) => {
+          releasePrompt = () => resolve({ stopReason: "end_turn" })
+        })
+      },
+    })
+    await bridge.setMode(SID, "accept-edits")
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const { stream } = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      headers: { "x-opencode-session-id": SID, "x-opencode-variant": "high" },
+    } as any)
+    const reading = readAllParts(stream)
+    await waitFor(() => promptStarted)
+
+    // Live -32602 refusal keeps accept-edits, drops auto from availableModes, and keeps the active turn running.
+    const st = await bridge.setMode(SID, "auto")
+    expect(st.mode).toBe("accept-edits")
+    expect(st.busy).toBe(true)
+    expect(st.connected).toBe(true)
+    expect(st.lastError).toBeNull()
+    expect(st.availableModes).toEqual(["accept-edits", "default"])
+    expect(st.modeNotice).toContain("accept-edits")
+
+    releasePrompt()
+    const parts = await reading
+    expect(parts.find((p) => p.type === "finish")?.finishReason).toEqual({ unified: "stop", raw: "end_turn" })
+
+    // On a fresh session where auto is selected but refused with -32602 at startup, fallback uses previousMode ("accept-edits").
+    await bridge.resetSession(SID)
+    await bridge.setMode(SID, "auto")
+    promptStarted = false
+    const { stream: stream2 } = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "hi again" }] }],
+      headers: { "x-opencode-session-id": SID, "x-opencode-variant": "high" },
+    } as any)
+    const reading2 = readAllParts(stream2)
+    await waitFor(() => promptStarted)
+    releasePrompt()
+    await reading2
+    expect(bridge.getState(SID).mode).toBe("accept-edits")
+    expect(bridge.getState(SID).modeNotice).toContain("accept-edits")
+    expect(calls.setModes.slice(-2).map((m) => m.modeId)).toEqual(["auto", "accept-edits"])
+    await bridge.disposeAll()
+  })
+
+  test("selectModel falls back to setConfigOption only on -32601/-32602 and requires both options acknowledged", async () => {
+    // Fallback succeeds on -32601 and sends both model and thought_level.
+    {
+      const { bridge, calls, runTurn } = makeModeBridge({
+        onSetModel: async () => {
+          throw acpErr(-32601, "Method not found")
+        },
+      })
+      const parts = await runTurn("gemini-4-neon", "high")
+      expect(parts.find((p) => p.type === "finish")?.finishReason).toEqual({ unified: "stop", raw: "end_turn" })
+      expect(calls.setConfigs.map((c) => [c.configId, c.value])).toEqual([
+        ["model", "gemini-4-neon"],
+        ["thought_level", "high"],
+      ])
+      expect(calls.prompts).toHaveLength(1)
+      await bridge.disposeAll()
+    }
+
+    // thought_level refusal fails closed cleanly without prompting.
+    {
+      const { bridge, calls, runTurn } = makeModeBridge({
+        onSetModel: async () => {
+          throw acpErr(-32602, "Unsupported model")
+        },
+        onSetConfigOption: async (_idx, _sid, configId) => {
+          if (configId === "thought_level") throw acpErr(-32602, "bad level")
+          return {}
+        },
+      })
+      const parts = await runTurn("gemini-4-neon", "high")
+      expect(parts.some((p) => p.type === "error")).toBe(false)
+      expect(parts.find((p) => p.type === "finish")?.finishReason).toEqual({
+        unified: "stop",
+        raw: "model_not_acknowledged",
+      })
+      expect(calls.prompts).toHaveLength(0)
+      expect(calls.disposed).toEqual([0])
+      await bridge.disposeAll()
+    }
+
+    // Quota (-32000 + RESOURCE_EXHAUSTED) and auth (-32000) and internal (-32603) do NOT fall back to setConfigOption.
+    const noFallbackCases: Array<[string, () => Error, string]> = [
+      ["quota", () => acpErr(-32000, "Quota", { status: "RESOURCE_EXHAUSTED" }), "quota_cooldown"],
+      ["auth", () => acpErr(-32000, "Auth required"), "agy_auth_failed"],
+      ["internal", () => acpErr(-32603, "Internal"), "model_not_acknowledged"],
+    ]
+    for (const [label, makeErr, expectedRaw] of noFallbackCases) {
+      const { bridge, calls, runTurn } = makeModeBridge({
+        onSetModel: async () => {
+          throw makeErr()
+        },
+      })
+      const parts = await runTurn("gemini-4-neon", "high")
+      expect(parts.some((p) => p.type === "error"), label).toBe(false)
+      expect(parts.find((p) => p.type === "finish")?.finishReason, label).toEqual({
+        unified: "stop",
+        raw: expectedRaw,
+      })
+      expect(calls.setConfigs, label).toHaveLength(0)
+      expect(calls.prompts, label).toHaveLength(0)
+      await bridge.disposeAll()
+    }
+  })
+
+  test("start failures (AcpExitedError, auth) return non-retryable clean stop streams instead of throwing", async () => {
+    for (const [err, expectedRaw] of [
+      [new AcpExitedError(1, null), "agy_exited"],
+      [acpErr(-32000, "Auth required"), "agy_auth_failed"],
+    ] as const) {
+      const { bridge, calls, runTurn } = makeModeBridge({
+        onInitialize: async () => {
+          throw err
+        },
+      })
+      const parts = await runTurn()
+      expect(parts.some((p) => p.type === "error")).toBe(false)
+      expect(parts.find((p) => p.type === "finish")?.finishReason).toEqual({
+        unified: "stop",
+        raw: expectedRaw,
+      })
+      expect(calls.prompts).toHaveLength(0)
+      await bridge.disposeAll()
+    }
+  })
+
+  test("GUI filters advertised modes while keeping all modes visible when none are advertised, and surfaces modeNotice", () => {
+    const gui = fs.readFileSync(path.join(import.meta.dir, "../src/gui.tsx"), "utf8")
+    expect(gui).toContain("visibleModeOptions")
+    expect(gui).toContain("advertised.includes(m.id)")
+    expect(gui).toContain("st?.modeNotice")
+  })
+
+  test("live setMode failClosed while selectModel is pending stops cleanly without prompting disposed child or retrying", async () => {
+    let releaseModel!: () => void
+    let modelPending = false
+    const { bridge, calls, runTurn } = makeModeBridge({
+      onSetMode: async (_idx, _sid, modeId) => {
+        if (modeId === "plan") throw acpErr(-32602, "mode refused")
+        return {}
+      },
+      onSetModel: () => {
+        modelPending = true
+        return new Promise((resolve) => {
+          releaseModel = () => resolve({})
+        })
+      },
+    })
+    const turnPromise = runTurn()
+    await waitFor(() => modelPending)
+
+    const modeState = await bridge.setMode(SID, "plan")
+    expect(modeState.connected).toBe(false)
+    expect(modeState.lastError).toContain('did not acknowledge mode "plan"')
+
+    releaseModel()
+    const parts = await turnPromise
+    expect(parts.some((p) => p.type === "error")).toBe(false)
+    expect(parts.find((p) => p.type === "finish")?.finishReason).toEqual({
+      unified: "stop",
+      raw: "mode_not_acknowledged",
+    })
+    expect(calls.prompts).toHaveLength(0)
+    expect(calls.spawns).toBe(1)
+    await bridge.disposeAll()
+  })
+
+  test("resetSession during failClosed dispose is not overwritten by stale lastError", async () => {
+    let releaseDispose!: () => void
+    let disposeStarted = false
+    const store = new Map<string, string>()
+    const ctx = {
+      location: { directory: "/tmp" },
+      storage: {
+        get: (k: string) => Effect.succeed(store.get(k)),
+        set: (k: string, v: unknown) => Effect.sync(() => void store.set(k, String(v))),
+        remove: (k: string) => Effect.sync(() => void store.delete(k)),
+      },
+      permission: { assert: () => Effect.void },
+    } as any
+    const createProc = () => {
+      const proc: any = {
+        isClosed: false,
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "acp-slow-dispose" }),
+        resumeSession: async (p: any) => ({ sessionId: p.sessionId }),
+        setMode: async (_sid: string, modeId: string) => {
+          if (modeId === "plan") throw acpErr(-32602, "mode refused")
+          return {}
+        },
+        setModel: async () => ({}),
+        setConfigOption: async () => ({}),
+        prompt: async () => ({ stopReason: "end_turn" }),
+        notifyCancel: () => {},
+        closeSession: async () => ({}),
+        dispose: async () => {
+          proc.isClosed = true
+          disposeStarted = true
+          await new Promise<void>((r) => {
+            releaseDispose = r
+          })
+        },
+      }
+      return proc
+    }
+    const bridge = new SessionBridgeManager(ctx, "/tmp", undefined, { createProc })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const { stream } = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      headers: { "x-opencode-session-id": SID, "x-opencode-variant": "high" },
+    } as any)
+    await readAllParts(stream)
+
+    const modePromise = bridge.setMode(SID, "plan")
+    await waitFor(() => disposeStarted)
+
+    const resetState = await bridge.resetSession(SID)
+    expect(resetState.lastError).toBeNull()
+
+    releaseDispose()
+    await modePromise
+    expect(bridge.getState(SID).lastError).toBeNull()
+    await bridge.disposeAll()
+  })
+
+  test("LRU idle eviction clears availableModes and modeNotice while preserving stored acpSessionId", async () => {
+    const { bridge, store } = makeModeBridge({
+      newResult: () => ({ modes: { availableModes: [{ id: "default" }, { id: "plan" }] } }),
+    })
+    for (const sid of ["lru-m-1", "lru-m-2", "lru-m-3"]) {
+      await bridge.warmSession(sid)
+      await waitFor(() => bridge.getState(sid).connected)
+    }
+    // Wait until the oldest idle warmed session is evicted by MAX_IDLE_WARMED_SESSIONS (2).
+    await waitFor(() => !bridge.getState("lru-m-1").connected)
+    const evicted = bridge.getState("lru-m-1")
+    expect(evicted.availableModes).toBeUndefined()
+    expect(evicted.modeNotice).toBeUndefined()
+    expect(store.get("antigravity-acp:session:lru-m-1")).toBe("acp-1")
+    await bridge.disposeAll()
   })
 })

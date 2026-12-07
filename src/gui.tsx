@@ -550,6 +550,14 @@ export default Plugin.define({
 
       const activeMode = (): AcpMode => state()?.mode ?? "auto"
       const codeModeEnabled = () => state()?.codeModeEnabled ?? true
+      // Keep all modes (including "auto") visible until agy explicitly advertises a narrower mode list.
+      const visibleModeOptions = () => {
+        const advertised = state()?.availableModes
+        if (!advertised || advertised.length === 0) {
+          return MODE_OPTIONS
+        }
+        return MODE_OPTIONS.filter((m) => advertised.includes(m.id))
+      }
       const activeModeMeta = () => MODE_OPTIONS.find((m) => m.id === activeMode()) ?? MODE_OPTIONS[0]
 
       const cooldownSeconds = () => {
@@ -592,6 +600,7 @@ export default Plugin.define({
           }
         }
         if (st?.lastError) return { tone: "danger", text: st.lastError }
+        if (st?.modeNotice) return { tone: "warning", text: st.modeNotice }
         return undefined
       }
 
@@ -614,6 +623,13 @@ export default Plugin.define({
         try {
           const next = await getRpc().setMode({ sessionID: sid, mode }, buildOpts(dir))
           updateSessionState(sid, next, gen)
+          if (next.modeNotice) {
+            ctx.toast.show({
+              title: "Approval mode unchanged",
+              description: next.modeNotice,
+              variant: "default",
+            })
+          }
         } catch (err) {
           setActionError(fmtErr(err))
         } finally {
@@ -707,7 +723,7 @@ export default Plugin.define({
               </span>
             </div>
             <div role="group" aria-labelledby={modeHeadingId} class="agy-mode-grid">
-              <For each={MODE_OPTIONS}>
+              <For each={visibleModeOptions()}>
                 {(opt) => {
                   const selected = () => activeMode() === opt.id
                   const saving = () => modeSaving() === opt.id

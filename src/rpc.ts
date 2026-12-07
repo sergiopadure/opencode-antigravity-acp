@@ -14,6 +14,8 @@ export interface AcpSessionState {
   readonly relayedToolCount: number
   readonly lastError: string | null
   readonly cooldownUntil: number | null
+  readonly availableModes?: readonly AcpMode[]
+  readonly modeNotice?: string
 }
 
 const sessionIdSchema = {
@@ -39,6 +41,11 @@ const stateSchema = {
     relayedToolCount: { type: "number" },
     lastError: { anyOf: [{ type: "string" }, { type: "null" }] },
     cooldownUntil: { anyOf: [{ type: "number" }, { type: "null" }] },
+    availableModes: {
+      type: "array",
+      items: { type: "string", enum: ["auto", "accept-edits", "default", "plan"] },
+    },
+    modeNotice: { type: "string" },
   },
   required: [
     "sessionID",
