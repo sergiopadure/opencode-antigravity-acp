@@ -4236,6 +4236,28 @@ describe("session/resume results and errors, cached catalog on empty discovery",
     await bridge.disposeAll()
   })
 
+  test.skipIf(process.platform !== "linux")("a renamed resume id is locked too, and a busy one stops the turn before any prompt", async () => {
+    const { bridge, calls, turn } = makeResumeBridge(async () => ({ sessionId: "acp-renamed-locked" }))
+    try {
+      await turn()
+      expect(calls.prompts).toEqual(["acp-renamed-locked"])
+      expect(await acquireConversationLock("native", "acp-renamed-locked")).toEqual({ kind: "busy" })
+    } finally {
+      await bridge.disposeAll()
+    }
+    const free = await acquireConversationLock("native", "acp-renamed-locked")
+    expect(free.kind).toBe("held")
+    const other = makeResumeBridge(async () => ({ sessionId: "acp-renamed-locked" }))
+    try {
+      const parts = await other.turn()
+      expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "agy_session_busy" } })
+      expect(other.calls.prompts).toEqual([])
+    } finally {
+      if (free.kind === "held") closeLockFd(free.fd)
+      await other.bridge.disposeAll()
+    }
+  })
+
   const UNREADABLE = "Failed to read session acp-stored; retry, or load it with session/load"
   for (const [code, message] of [
     [-32002, "Resource not found"],

@@ -1776,6 +1776,15 @@ export class SessionBridgeManager {
         }
 
         if (this.disposed) throw new PluginDisposedError()
+        if (hold && resumedSessionId && resumedSessionId !== storedId) {
+          // The agent answered with another native id: take that lock too before anything installs or prompts it.
+          const result = await acquireConversationLock("native", resumedSessionId, this.flockPath)
+          if (result.kind === "busy") throw new ConversationLockError(true)
+          if (result.kind === "unavailable") throw new ConversationLockError(false)
+          if (result.kind === "held") hold.add(result.fd)
+          if (this.disposed) throw new PluginDisposedError()
+          throwIfStale()
+        }
         if (!resumedSessionId) {
           freshSession = true
           res = await proc.newSession({
