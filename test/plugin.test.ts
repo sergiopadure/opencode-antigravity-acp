@@ -451,10 +451,10 @@ describe("single writer per conversation", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-proc-lock-"))
     const pidFile = path.join(tmpDir, "descendant.pid")
     const fakeAgy = path.join(tmpDir, "fake-agy")
-    // Spawn a detached descendant in its own session so it survives AcpProcess's process-group kill.
+    // Spawn a detached descendant in its own session so it survives AcpProcess's process-group kill. It records its own pid, so the file only exists once setsid has run.
     fs.writeFileSync(
       fakeAgy,
-      `#!/bin/sh\nsetsid sh -c 'sleep 30' >/dev/null 2>&1 </dev/null &\necho $! > "${pidFile}"\nsleep 30\n`,
+      `#!/bin/sh\nsetsid sh -c 'echo $$ > "${pidFile}"; exec sleep 30' >/dev/null 2>&1 </dev/null &\nsleep 30\n`,
     )
     fs.chmodSync(fakeAgy, 0o755)
     const id = "prod-acp-descendant"
