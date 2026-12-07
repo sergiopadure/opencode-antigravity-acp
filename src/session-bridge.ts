@@ -2670,7 +2670,7 @@ export class SessionBridgeManager {
         // A failed resume ends the turn with a status message: a rejected stream would be retried by OpenCode Core.
         const resumeFailedResponse = (err: unknown) => {
           if (!(err instanceof AcpResumeFailedError)) return undefined
-          const msg = `Could not resume the Antigravity session: ${err.message}. Send another message to try again.`
+          const msg = `Could not resume the Antigravity session: ${err.message}. Send another message to try again, or run /agy-reset to start a fresh session.`
           s.lastError = msg
           bridge.notifyChanged(sessionID)
           return { stream: bridge.createImmediateTextStream(msg, "resume_failed") }

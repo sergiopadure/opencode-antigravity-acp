@@ -3433,6 +3433,7 @@ describe("session/resume results and errors, cached catalog on empty discovery",
       const parts = await turn()
       const text = parts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")
       expect(text).toContain("Could not resume the Antigravity session")
+      expect(text).toContain("/agy-reset")
       expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("resume_failed")
       expect(calls.resume).toBe(1)
       expect(calls.newSession).toBe(0)
