@@ -181,6 +181,8 @@ interface BridgeSession {
    * Consumed by the next real turn, which restores context via text handoff.
    */
   pendingFreshHandoff?: boolean
+  /** Native id of the empty replacement session the flag above was armed for. */
+  pendingFreshHandoffId?: string
   /**
    * Settles when the latest `proc.prompt()` so a follow-up turn can wait for a
    * cancelled prompt to settle server-side before sending a new prompt on
@@ -1720,6 +1722,7 @@ export class SessionBridgeManager {
         // persist immediately so LRU eviction keeps a resumable id.
         if (freshSession && opts?.markFreshHandoff && storedId) {
           s.pendingFreshHandoff = true
+          s.pendingFreshHandoffId = s.acpSessionId
         } else {
           await this.runStorageSet(s.sessionID, s.acpSessionId)
         }
@@ -2872,7 +2875,9 @@ export class SessionBridgeManager {
         // pendingFreshHandoff covers the warm path: the fresh install happened
         // in an earlier call, so this turn consumes the flag to restore history.
         const nonSystemTurnCount = options.prompt.filter((m) => m.role !== "system").length
-        const hadPendingFresh = s.pendingFreshHandoff === true
+        // Bound to its native id: after eviction the guarded start may resume the
+        // old populated id instead of the empty replacement, which needs no handoff.
+        const hadPendingFresh = s.pendingFreshHandoff === true && s.pendingFreshHandoffId === acpSessionId
         const hadFreshStart = freshSession || hadPendingFresh
         s.pendingFreshHandoff = undefined
         if (hadPendingFresh && !freshSession) {

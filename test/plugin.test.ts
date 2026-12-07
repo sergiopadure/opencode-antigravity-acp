@@ -2445,6 +2445,65 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     await bridge2.disposeAll()
   })
 
+  test("deferred handoff is bound to its replacement id: resuming the old populated id after eviction sends the thin prompt", async () => {
+    const SESSION_ID = "ses-handoff-evicted"
+    const key = `${SESSION_KEY_PREFIX}${SESSION_ID}`
+    const ctx = makeMockCtx({ [key]: "old-native" })
+    let captured: any[] | undefined
+    let resumeFailures = 1
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+      createProc: () => {
+        const fake = makeIdleFakeProc((prompt) => {
+          captured = prompt
+          return Promise.resolve({ stopReason: "end_turn" })
+        })
+        fake.newSession = async () => ({ sessionId: `replacement-${Math.random().toString(36).slice(2, 8)}` })
+        // Transient failure on the first resume only; the old id is intact and resumes later.
+        fake.resumeSession = async (params: any) => {
+          if (resumeFailures-- > 0) throw new Error("transient resume failure")
+          return { sessionId: params.sessionId }
+        }
+        return fake as any
+      },
+    })
+    await bridge.warmSession(SESSION_ID)
+    await waitFor(() => bridge.getState(SESSION_ID).connected)
+    const s = (bridge as any).getOrCreateSession(SESSION_ID)
+    // Warm resume failed: an empty replacement is installed, the handoff is armed,
+    // and the populated old id stays persisted.
+    expect(s.pendingFreshHandoff).toBeTruthy()
+    expect(s.acpSessionId).not.toBe("old-native")
+    expect(await (bridge as any).runStorageGet(SESSION_ID)).toBe("old-native")
+
+    // Warming two other sessions evicts this one before its first turn (cap is 2).
+    for (const sid of ["ses-handoff-evict-a", "ses-handoff-evict-b"]) {
+      await bridge.warmSession(sid)
+      await waitFor(() => bridge.getState(sid).connected)
+    }
+    await waitFor(() => !bridge.getState(SESSION_ID).connected)
+
+    const acpPrompt = [
+      { role: "user", content: [{ type: "text", text: "First ACP question" }] },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "ACP answer one" }],
+        providerOptions: { "antigravity-acp": { acp: true } },
+      },
+      { role: "user", content: [{ type: "text", text: "Back to ACP now" }] },
+    ] as any
+    const res = await bridge.createLanguageModel("gemini-4-neon").doStream({
+      prompt: acpPrompt,
+      headers: { "x-opencode-session-id": SESSION_ID },
+    } as any)
+    await readAllParts(res.stream)
+    // The turn runs in the populated old session, which already owns its history.
+    expect(s.acpSessionId).toBe("old-native")
+    expect(captured).toHaveLength(1)
+    expect(JSON.stringify(captured)).not.toContain(TEXT_ONLY_HANDOFF_HEADER)
+    expect((captured ?? [])[0].text).toBe("Back to ACP now")
+    await bridge.disposeAll()
+  })
+
   test("finding 5: file parts accept data URIs and raw inline base64, reject URLs/paths/plain text", () => {
     const rawB64 = Buffer.from("x".repeat(48)).toString("base64")
     expect(rawB64.length % 4).toBe(0)
